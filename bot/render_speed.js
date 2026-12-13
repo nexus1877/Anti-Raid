@@ -1,193 +1,204 @@
 const crypto = require("crypto");
-const zlib = require("zlib");
 const http = require("http");
 const https = require("https");
 
-const MAX_CACHE_ENTRIES = 64;
-const MAX_CACHE_BYTES = 12 * 1024 * 1024;
-const ASSET_TTL_MS = 60 * 1000;
-const MEMORY_CEILING_MB = 400;
+const MAX_VERDICT_CACHE = 512;
+const VERDICT_TTL_MS = 90 * 1000;
+const MEMORY_CEILING_MB = 360;
 
-const buildCache = new Map();
-const assetCache = new Map();
-let cacheBytes = 0;
+const verdictCache = new Map();
+const trackedMaps = new Set();
+const actionQueue = [];
+
+const isRender = Boolean(process.env.RENDER || process.env.RENDER_EXTERNAL_URL);
+const maxConcurrent = isRender ? 4 : 8;
+let activeActions = 0;
+let eventLoopLagMs = 0;
 
 const metrics = {
-  cacheHits: 0,
-  cacheMisses: 0,
-  gzipResponses: 0,
-  queuedJobs: 0,
+  verdictHits: 0,
+  verdictMisses: 0,
+  actionsQueued: 0,
   evictions: 0,
+  healthPings: 0,
 };
 
-function makeBuildKey(code, preset, mode) {
+function makeSignature(keyParts) {
   return crypto
-    .createHash("sha256")
-    .update(String(preset) + "|" + String(mode) + "|" + String(code))
+    .createHash("sha1")
+    .update(Array.isArray(keyParts) ? keyParts.join("|") : String(keyParts || ""))
     .digest("hex");
 }
 
-function getCachedBuild(code, preset, mode) {
-  const key = makeBuildKey(code, preset, mode);
-  const entry = buildCache.get(key);
+function getCachedVerdict(sig) {
+  const key = makeSignature(sig);
+  const entry = verdictCache.get(key);
   if (!entry) {
-    metrics.cacheMisses += 1;
+    metrics.verdictMisses += 1;
     return null;
   }
-  buildCache.delete(key);
-  buildCache.set(key, entry);
-  metrics.cacheHits += 1;
-  return entry.output;
+  if (Date.now() > entry.exp) {
+    verdictCache.delete(key);
+    metrics.verdictMisses += 1;
+    return null;
+  }
+  verdictCache.delete(key);
+  verdictCache.set(key, entry);
+  metrics.verdictHits += 1;
+  return entry.verdict;
 }
 
-function setCachedBuild(code, preset, mode, output) {
-  if (typeof output !== "string" || output.length === 0) return;
-  const bytes = Buffer.byteLength(output, "utf8");
-  if (bytes > 2 * 1024 * 1024) return;
-  const key = makeBuildKey(code, preset, mode);
-  if (buildCache.has(key)) {
-    const old = buildCache.get(key);
-    cacheBytes -= old.bytes;
-    buildCache.delete(key);
+function setCachedVerdict(sig, verdict, ttlMs = VERDICT_TTL_MS) {
+  if (!verdict || typeof verdict !== "object") return;
+  const key = makeSignature(sig);
+  if (verdictCache.has(key)) {
+    verdictCache.delete(key);
   }
-  while (buildCache.size >= MAX_CACHE_ENTRIES || cacheBytes + bytes > MAX_CACHE_BYTES) {
-    const oldestKey = buildCache.keys().next().value;
-    if (!oldestKey) break;
-    const old = buildCache.get(oldestKey);
-    cacheBytes -= old.bytes;
-    buildCache.delete(oldestKey);
+  while (verdictCache.size >= MAX_VERDICT_CACHE) {
+    const oldest = verdictCache.keys().next().value;
+    if (!oldest) break;
+    verdictCache.delete(oldest);
     metrics.evictions += 1;
   }
-  buildCache.set(key, { output, bytes, ts: Date.now() });
-  cacheBytes += bytes;
+  verdictCache.set(key, { verdict, exp: Date.now() + ttlMs });
 }
 
-function getCachedAsset(key, loaderFn) {
-  const now = Date.now();
-  const hit = assetCache.get(key);
-  if (hit && now - hit.ts < ASSET_TTL_MS) {
-    return hit.val;
+function pruneWindow(arr, cutoffMs) {
+  while (arr.length > 0 && arr[0].ts < cutoffMs) {
+    arr.shift();
   }
-  const val = loaderFn();
-  if (val !== null && val !== undefined) {
-    assetCache.set(key, { val, ts: now });
-  }
-  return val;
 }
 
-const isRender = Boolean(process.env.RENDER || process.env.RENDER_EXTERNAL_URL);
-const maxConcurrent = isRender ? 1 : 2;
-let activeJobs = 0;
-const waitQueue = [];
+function registerTracker(map, windowMs) {
+  trackedMaps.add({ map, windowMs });
+}
 
 function pumpQueue() {
-  while (activeJobs < maxConcurrent && waitQueue.length > 0) {
-    waitQueue.sort((a, b) => a.weight - b.weight);
-    const next = waitQueue.shift();
-    activeJobs += 1;
+  while (activeActions < maxConcurrent && actionQueue.length > 0) {
+    actionQueue.sort((a, b) => a.priority - b.priority);
+    const job = actionQueue.shift();
+    activeActions += 1;
     Promise.resolve()
-      .then(() => next.fn())
-      .then(next.resolve, next.reject)
+      .then(() => job.fn())
+      .then(job.resolve, job.reject)
       .finally(() => {
-        activeJobs -= 1;
+        activeActions -= 1;
         pumpQueue();
       });
   }
 }
 
-function runQueued(fn, weight = 0) {
-  metrics.queuedJobs += 1;
+function runAction(fn, priority = 1) {
+  metrics.actionsQueued += 1;
   return new Promise((resolve, reject) => {
-    waitQueue.push({ fn, weight, resolve, reject });
+    actionQueue.push({ fn, priority, resolve, reject });
     pumpQueue();
   });
 }
 
-function sendCompressed(req, res, statusCode, headers, body) {
-  const buf = Buffer.isBuffer(body) ? body : Buffer.from(String(body || ""), "utf8");
-  const accept = String((req && req.headers && req.headers["accept-encoding"]) || "").toLowerCase();
-  if (buf.length > 1024 && accept.includes("gzip")) {
-    zlib.gzip(buf, { level: 6 }, (err, gz) => {
-      if (err || !gz) {
-        res.writeHead(statusCode, headers);
-        res.end(buf);
-        return;
-      }
-      metrics.gzipResponses += 1;
-      const outHeaders = Object.assign({}, headers, {
-        "Content-Encoding": "gzip",
-        Vary: "Accept-Encoding",
-        "Content-Length": gz.length,
-      });
-      res.writeHead(statusCode, outHeaders);
-      res.end(gz);
-    });
-    return;
+function sweepMemory() {
+  const now = Date.now();
+  for (const [k, v] of verdictCache) {
+    if (now > v.exp) {
+      verdictCache.delete(k);
+    }
   }
-  res.writeHead(statusCode, Object.assign({}, headers, { "Content-Length": buf.length }));
-  res.end(buf);
-}
-
-function trimMemoryIfNeeded() {
+  for (const item of trackedMaps) {
+    const cutoff = now - item.windowMs;
+    for (const [k, arr] of item.map) {
+      if (Array.isArray(arr)) {
+        pruneWindow(arr, cutoff);
+        if (arr.length === 0) item.map.delete(k);
+      }
+    }
+  }
   const rssMb = process.memoryUsage().rss / (1024 * 1024);
   if (rssMb > MEMORY_CEILING_MB) {
-    buildCache.clear();
-    assetCache.clear();
-    cacheBytes = 0;
+    verdictCache.clear();
     metrics.evictions += 1;
   }
 }
 
-function startRenderOptimizer(opts = {}) {
+function startAntiRaidRenderSpeed(opts = {}) {
+  const port = Number(opts.port || process.env.PORT || 0);
   const externalUrl = String(process.env.RENDER_EXTERNAL_URL || "").trim();
-  const port = opts.port || process.env.PORT || 3000;
+  const getExtraStats = typeof opts.getStats === "function" ? opts.getStats : () => ({});
 
-  const memTimer = setInterval(trimMemoryIfNeeded, 60 * 1000);
-  if (memTimer.unref) memTimer.unref();
+  if (port > 0) {
+    const server = http.createServer((req, res) => {
+      if (req.url === "/health" || req.url === "/api/health" || req.url === "/") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            service: "oxygen-antiraid",
+            speed: getAntiRaidSpeedStats(),
+            bot: getExtraStats(),
+          })
+        );
+        return;
+      }
+      if (req.url === "/antiraid/stats") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, speed: getAntiRaidSpeedStats(), bot: getExtraStats() }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.listen(port, "0.0.0.0", () => {
+      console.log("[Anti-Raid Render Speed] Health server listening on port " + port);
+    });
+  }
 
   if (externalUrl) {
-    const healthUrl = externalUrl.replace(/\/+$/, "") + "/api/health";
+    const healthUrl = externalUrl.replace(/\/+$/, "") + "/health";
     const pingTimer = setInterval(() => {
       try {
         const proto = healthUrl.startsWith("https") ? https : http;
-        const r = proto.get(healthUrl, { timeout: 5000 }, (res) => res.resume());
+        const r = proto.get(healthUrl, { timeout: 5000 }, (res) => {
+          metrics.healthPings += 1;
+          res.resume();
+        });
         r.on("error", () => {});
         r.on("timeout", () => r.destroy());
       } catch (_) {}
     }, 12 * 60 * 1000);
     if (pingTimer.unref) pingTimer.unref();
-  } else {
-    const localUrl = "http://127.0.0.1:" + port + "/api/health";
-    const localTimer = setInterval(() => {
-      try {
-        const r = http.get(localUrl, { timeout: 3000 }, (res) => res.resume());
-        r.on("error", () => {});
-        r.on("timeout", () => r.destroy());
-      } catch (_) {}
-    }, 12 * 60 * 1000);
-    if (localTimer.unref) localTimer.unref();
   }
+
+  let lastCheck = Date.now();
+  const lagTimer = setInterval(() => {
+    const now = Date.now();
+    eventLoopLagMs = Math.max(0, now - lastCheck - 5000);
+    lastCheck = now;
+  }, 5000);
+  if (lagTimer.unref) lagTimer.unref();
+
+  const gcTimer = setInterval(sweepMemory, 45 * 1000);
+  if (gcTimer.unref) gcTimer.unref();
 }
 
-function getSpeedStats() {
+function getAntiRaidSpeedStats() {
   return {
     isRender,
     maxConcurrent,
-    activeJobs,
-    queueDepth: waitQueue.length,
-    cacheEntries: buildCache.size,
-    cacheMB: Math.round((cacheBytes / (1024 * 1024)) * 100) / 100,
+    activeActions,
+    queueDepth: actionQueue.length,
+    verdictCacheSize: verdictCache.size,
+    eventLoopLagMs,
     rssMB: Math.round((process.memoryUsage().rss / (1024 * 1024)) * 100) / 100,
     metrics: Object.assign({}, metrics),
   };
 }
 
 module.exports = {
-  getCachedBuild,
-  setCachedBuild,
-  getCachedAsset,
-  runQueued,
-  sendCompressed,
-  startRenderOptimizer,
-  getSpeedStats,
+  getCachedVerdict,
+  setCachedVerdict,
+  pruneWindow,
+  registerTracker,
+  runAction,
+  sweepMemory,
+  startAntiRaidRenderSpeed,
+  getAntiRaidSpeedStats,
 };
