@@ -1,9 +1,9 @@
 const crypto = require("crypto");
 const { EmbedBuilder, PermissionFlagsBits } = require("discord.js");
+const renderSpeed = require("./render_speed");
 
 function createAntiRaidEngine(opts = {}) {
-  const client = opts.client;
-  const ownerId = String(opts.ownerId || process.env.OXYGEN_OWNER_ID || "").trim();
+  const ownerId = String(opts.ownerId || process.env.OXYGEN_OWNER_ID || process.env.OWNER_ID || "").trim();
   const logChannelId = String(opts.logChannelId || process.env.ANTIRAID_LOG_CHANNEL_ID || "").trim();
   const geminiKey = String(opts.geminiApiKey || process.env.GEMINI_API_KEY || "").trim();
   const openaiKey = String(opts.openaiApiKey || process.env.OPENAI_API_KEY || "").trim();
@@ -14,21 +14,10 @@ function createAntiRaidEngine(opts = {}) {
   const userMsgs = new Map();
   const userStrikes = new Map();
   const guildLockdown = new Map();
-  const cleanupTimer = setInterval(() => {
-    const now = Date.now();
-    for (const [gid, arr] of guildJoins.entries()) {
-      pruneArray(arr, now - 20000);
-      if (arr.length === 0) guildJoins.delete(gid);
-    }
-    for (const [k, arr] of userMsgs.entries()) {
-      pruneArray(arr, now - 15000);
-      if (arr.length === 0) userMsgs.delete(k);
-    }
-    for (const [gid, ts] of guildLockdown.entries()) {
-      if (now - ts >= 120000) guildLockdown.delete(gid);
-    }
-  }, 60 * 1000);
-  if (cleanupTimer.unref) cleanupTimer.unref();
+
+  renderSpeed.registerTracker(guildJoins, 30000);
+  renderSpeed.registerTracker(userMsgs, 20000);
+
   const stats = {
     evaluated: 0,
     punishments: 0,
@@ -53,19 +42,13 @@ function createAntiRaidEngine(opts = {}) {
     /@everyone|@here/i,
   ];
 
-  function pruneArray(arr, cutoffMs) {
-    while (arr.length > 0 && arr[0].ts < cutoffMs) {
-      arr.shift();
-    }
-  }
-
   function hashText(s) {
     return crypto.createHash("sha1").update(String(s || "").toLowerCase().trim()).digest("hex").slice(0, 12);
   }
 
   function isImmune(member) {
     if (!member) return true;
-    if (member.id === ownerId) return true;
+    if (ownerId && member.id === ownerId) return true;
     if (member.guild && member.id === member.guild.ownerId) return true;
     if (member.user && member.user.bot) return true;
     if (member.permissions) {
@@ -106,10 +89,6 @@ function createAntiRaidEngine(opts = {}) {
       if (ctx.similarNameCount >= 3) {
         score += 25;
         reasons.push("patterned_raid_username");
-      }
-      if (ctx.lockdownActive) {
-        score += 25;
-        reasons.push("active_raid_lockdown");
       }
     } else {
       if (ctx.msgRate10s >= 7) {
@@ -219,7 +198,7 @@ function createAntiRaidEngine(opts = {}) {
         const data = await resp.json();
         const txt = data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts && data.candidates[0].content.parts[0] && data.candidates[0].content.parts[0].text;
         if (!txt) return null;
-        return JSON.parse(String(txt).replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/```\s*$/, "").trim());
+        return JSON.parse(txt);
       }
 
       if (openaiKey) {
@@ -241,7 +220,7 @@ function createAntiRaidEngine(opts = {}) {
         const data = await resp.json();
         const txt = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
         if (!txt) return null;
-        return JSON.parse(String(txt).replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/```\s*$/, "").trim());
+        return JSON.parse(txt);
       }
     } catch (_) {
       return null;
@@ -253,13 +232,22 @@ function createAntiRaidEngine(opts = {}) {
 
   async function evaluateThreat(ctx) {
     stats.evaluated += 1;
+    const cacheSig = ctx.type === "message"
+      ? ["msg", ctx.msgRate10s, ctx.duplicateCount, ctx.mentionCount, ctx.everyonePing ? 1 : 0, ctx.suspiciousLink ? 1 : 0, ctx.priorStrikes, hashText(ctx.contentPreview || "")]
+      : ["join", ctx.recentJoinCount, ctx.hasAvatar ? 1 : 0, ctx.similarNameCount, ctx.priorStrikes, ctx.accountAgeHours < 6 ? "lt6" : ctx.accountAgeHours < 72 ? "lt72" : "old"];
+
+    const cached = renderSpeed.getCachedVerdict(cacheSig);
+    if (cached) return cached;
+
     const localVerdict = computeLocalVerdict(ctx);
+    let finalVerdict = Object.assign({}, localVerdict, { engine: "Oxygen-Neural-Heuristic" });
+
     if (localVerdict.confidence >= 30 && localVerdict.confidence < 90 && (geminiKey || openaiKey)) {
-      const aiVerdict = await askExternalAI(ctx, localVerdict);
+      const aiVerdict = await renderSpeed.runAction(() => askExternalAI(ctx, localVerdict), 2);
       if (aiVerdict && typeof aiVerdict.violated === "boolean" && typeof aiVerdict.punishment === "string") {
         const allowed = new Set(["NONE", "WARN", "TIMEOUT", "KICK", "BAN"]);
         if (allowed.has(aiVerdict.punishment.toUpperCase())) {
-          return {
+          finalVerdict = {
             violated: aiVerdict.violated,
             rule: String(aiVerdict.rule || localVerdict.rule),
             confidence: Number(aiVerdict.confidence) || localVerdict.confidence,
@@ -272,11 +260,13 @@ function createAntiRaidEngine(opts = {}) {
         }
       }
     }
-    return Object.assign({}, localVerdict, { engine: "Oxygen-Neural-Heuristic" });
+
+    renderSpeed.setCachedVerdict(cacheSig, finalVerdict);
+    return finalVerdict;
   }
 
-  async function sendLog(guild, member, verdict, message) {
-    const targetId = logChannelId;
+  async function sendLog(guild, member, verdict, message, overrideLogChannelId) {
+    const targetId = overrideLogChannelId || logChannelId;
     let ch = null;
     if (targetId && guild) {
       ch = guild.channels.cache.get(targetId) || (await guild.channels.fetch(targetId).catch(() => null));
@@ -302,7 +292,7 @@ function createAntiRaidEngine(opts = {}) {
     await ch.send({ embeds: [embed] }).catch(() => {});
   }
 
-  async function executePunishment(guild, member, verdict, message) {
+  async function executePunishment(guild, member, verdict, message, overrideLogChannelId) {
     if (!verdict || !verdict.violated || verdict.punishment === "NONE") return false;
     if (!member || isImmune(member)) return false;
 
@@ -339,12 +329,12 @@ function createAntiRaidEngine(opts = {}) {
       }
     }
 
-    await sendLog(guild, member, verdict, message);
+    await sendLog(guild, member, verdict, message, overrideLogChannelId);
     return true;
   }
 
-  async function onMemberJoin(member) {
-    if (!enabled || !member || !member.guild || isImmune(member)) return;
+  async function onMemberJoin(member, guildLogChannelId) {
+    if (!enabled || !member || !member.guild || isImmune(member)) return false;
     const now = Date.now();
     const gid = member.guild.id;
     let list = guildJoins.get(gid);
@@ -354,7 +344,7 @@ function createAntiRaidEngine(opts = {}) {
     }
     const prefix = (member.user.username || "").slice(0, 4).toLowerCase();
     list.push({ ts: now, id: member.id, prefix });
-    pruneArray(list, now - 20000);
+    renderSpeed.pruneWindow(list, now - 20000);
 
     const similarNameCount = list.filter((x) => x.prefix === prefix).length;
     const accountAgeHours = (now - member.user.createdTimestamp) / 3600000;
@@ -377,11 +367,12 @@ function createAntiRaidEngine(opts = {}) {
 
     const verdict = await evaluateThreat(ctx);
     if (verdict.violated) {
-      await executePunishment(member.guild, member, verdict, null);
+      return await renderSpeed.runAction(() => executePunishment(member.guild, member, verdict, null, guildLogChannelId), 1);
     }
+    return false;
   }
 
-  async function onMessage(message) {
+  async function onMessage(message, guildLogChannelId) {
     if (!enabled || !message || !message.guild || !message.member) return false;
     if (isImmune(message.member)) return false;
 
@@ -394,11 +385,12 @@ function createAntiRaidEngine(opts = {}) {
     }
     const h = hashText(message.content || "");
     rec.push({ ts: now, hash: h });
-    pruneArray(rec, now - 15000);
+    renderSpeed.pruneWindow(rec, now - 15000);
 
     const msgRate10s = rec.filter((x) => now - x.ts <= 10000).length;
     const duplicateCount = rec.filter((x) => x.hash === h && h !== "").length;
-    const mentionCount = (message.mentions && message.mentions.users ? message.mentions.users.size : 0) +
+    const mentionCount =
+      (message.mentions && message.mentions.users ? message.mentions.users.size : 0) +
       (message.mentions && message.mentions.roles ? message.mentions.roles.size : 0);
     const everyonePing = Boolean(message.mentions && message.mentions.everyone);
     const content = String(message.content || "");
@@ -423,7 +415,7 @@ function createAntiRaidEngine(opts = {}) {
 
     const verdict = await evaluateThreat(ctx);
     if (verdict.violated) {
-      return await executePunishment(message.guild, message.member, verdict, message);
+      return await renderSpeed.runAction(() => executePunishment(message.guild, message.member, verdict, message, guildLogChannelId), 1);
     }
     return false;
   }
