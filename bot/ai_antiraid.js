@@ -5,7 +5,7 @@ function createAntiRaidEngine(opts = {}) {
   const client = opts.client;
   const ownerId = String(opts.ownerId || process.env.OXYGEN_OWNER_ID || "").trim();
   const logChannelId = String(opts.logChannelId || process.env.ANTIRAID_LOG_CHANNEL_ID || "").trim();
-  const geminiKey = String(opts.geminiApiKey || process.env.GEMINI_API_KEY || "AQ.Ab8RN6LfM8GfkZLnbTurfxG0gOvGhTuUiCo-ZGPRFptY1aYElQ").trim();
+  const geminiKey = String(opts.geminiApiKey || process.env.GEMINI_API_KEY || "").trim();
   const openaiKey = String(opts.openaiApiKey || process.env.OPENAI_API_KEY || "").trim();
 
   let enabled = String(process.env.ANTIRAID_ENABLED || "true").toLowerCase() !== "false";
@@ -14,6 +14,21 @@ function createAntiRaidEngine(opts = {}) {
   const userMsgs = new Map();
   const userStrikes = new Map();
   const guildLockdown = new Map();
+  const cleanupTimer = setInterval(() => {
+    const now = Date.now();
+    for (const [gid, arr] of guildJoins.entries()) {
+      pruneArray(arr, now - 20000);
+      if (arr.length === 0) guildJoins.delete(gid);
+    }
+    for (const [k, arr] of userMsgs.entries()) {
+      pruneArray(arr, now - 15000);
+      if (arr.length === 0) userMsgs.delete(k);
+    }
+    for (const [gid, ts] of guildLockdown.entries()) {
+      if (now - ts >= 120000) guildLockdown.delete(gid);
+    }
+  }, 60 * 1000);
+  if (cleanupTimer.unref) cleanupTimer.unref();
   const stats = {
     evaluated: 0,
     punishments: 0,
@@ -91,6 +106,10 @@ function createAntiRaidEngine(opts = {}) {
       if (ctx.similarNameCount >= 3) {
         score += 25;
         reasons.push("patterned_raid_username");
+      }
+      if (ctx.lockdownActive) {
+        score += 25;
+        reasons.push("active_raid_lockdown");
       }
     } else {
       if (ctx.msgRate10s >= 7) {
@@ -200,7 +219,7 @@ function createAntiRaidEngine(opts = {}) {
         const data = await resp.json();
         const txt = data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts && data.candidates[0].content.parts[0] && data.candidates[0].content.parts[0].text;
         if (!txt) return null;
-        return JSON.parse(txt);
+        return JSON.parse(String(txt).replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/```\s*$/, "").trim());
       }
 
       if (openaiKey) {
@@ -222,7 +241,7 @@ function createAntiRaidEngine(opts = {}) {
         const data = await resp.json();
         const txt = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
         if (!txt) return null;
-        return JSON.parse(txt);
+        return JSON.parse(String(txt).replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/```\s*$/, "").trim());
       }
     } catch (_) {
       return null;
