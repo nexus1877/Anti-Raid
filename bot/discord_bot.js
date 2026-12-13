@@ -1,1177 +1,922 @@
-const { createAntiRaidEngine } = require("./ai_antiraid");
-const renderSpeed = require("./render_speed");
 const {
   Client,
   GatewayIntentBits,
   Partials,
   EmbedBuilder,
   ActionRowBuilder,
-  StringSelectMenuBuilder,
   ButtonBuilder,
   ButtonStyle,
-  AttachmentBuilder,
   SlashCommandBuilder,
   PermissionFlagsBits,
+  AuditLogEvent,
+  ChannelType,
   REST,
   Routes,
 } = require("discord.js");
-const { spawn } = require("child_process");
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
-const https = require("https");
-const http = require("http");
+const renderSpeed = require("./render_speed");
+const { createAntiRaidEngine } = require("./ai_antiraid");
 
-const TOKEN = process.env.DISCORD_TOKEN;
-const ADMIN_KEY = process.env.OXYGEN_ADMIN_KEY || "";
-const OWNER_ID = process.env.OXYGEN_OWNER_ID || "";
-const BOT_NAME = "Oxygen Obfuscator";
-const COLOR_MAIN = 0x141414;
-const COLOR_GOLD = 0x8b5cf6;
-const AUTO_DELETE_DELAY = 60 * 1000;
-const MAX_FILE_SIZE = 1024 * 1024;
-const MAX_BODY_SIZE = 2 * 1024 * 1024;
-const TEMP_DIR = path.join(process.cwd(), "tmp");
+const TOKEN = String(process.env.ANTIRAID_TOKEN || process.env.DISCORD_TOKEN || "").trim();
+const BOT_OWNER_ID = String(process.env.OWNER_ID || process.env.OXYGEN_OWNER_ID || "").trim();
 const DATA_DIR = path.join(process.cwd(), "data");
-const KEYS_FILE = path.join(DATA_DIR, "api_keys.json");
+const CONFIG_FILE = path.join(DATA_DIR, "antiraid_config.json");
 
-if (!fs.existsSync(TEMP_DIR)) {
-  fs.mkdirSync(TEMP_DIR, { recursive: true });
-}
+const COLOR_PRIMARY = 0x1e1f22;
+const COLOR_ACCENT = 0xef4444;
+const COLOR_OK = 0x22c55e;
+const COLOR_WARN = 0xf59e0b;
+
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 }
 
-function findWebFile(targetNames) {
-  const wanted = targetNames.map((n) => n.toLowerCase());
-  const roots = Array.from(new Set([
-    __dirname,
-    path.resolve(__dirname, ".."),
-    path.resolve(__dirname, "..", ".."),
-    process.cwd(),
-    path.resolve(process.cwd(), ".."),
-  ]));
-  const hits = [];
-  function walk(dir, depth) {
-    if (depth > 3) return;
-    let entries;
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { return; }
-    for (const ent of entries) {
-      const name = ent.name;
-      if (name === "node_modules" || name === ".git" || name === "temp" || name === "data") continue;
-      const full = path.join(dir, name);
-      if (ent.isDirectory()) {
-        walk(full, depth + 1);
-      } else if (ent.isFile() && wanted.includes(name.toLowerCase())) {
-        hits.push(full);
-      }
+function defaultGuildConfig() {
+  return {
+    enabled: true,
+    logChannelId: null,
+    quarantineRoleId: null,
+    whitelistUsers: [],
+    whitelistRoles: [],
+    joinThreshold: 6,
+    joinWindowSec: 10,
+    minAccountAgeHours: 24,
+    spamThreshold: 5,
+    spamWindowSec: 5,
+    mentionLimit: 5,
+    antiNukeEnabled: true,
+    nukeThreshold: 3,
+    nukeWindowSec: 15,
+    raidAction: "kick",
+    autoLockdown: true,
+    lockdownActive: false,
+    savedOverwrites: {},
+  };
+}
+
+let allConfigs = {};
+try {
+  if (fs.existsSync(CONFIG_FILE)) {
+    allConfigs = JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8")) || {};
+  }
+} catch (_) {
+  allConfigs = {};
+}
+
+function saveConfigs() {
+  try {
+    fs.writeFileSync(CONFIG_FILE, JSON.stringify(allConfigs, null, 2), "utf8");
+  } catch (_) {}
+}
+
+function getGuildConfig(guildId) {
+  if (!allConfigs[guildId]) {
+    allConfigs[guildId] = defaultGuildConfig();
+    saveConfigs();
+  }
+  allConfigs[guildId] = Object.assign(defaultGuildConfig(), allConfigs[guildId]);
+  return allConfigs[guildId];
+}
+
+const joinTracker = new Map();
+const recentRaiders = new Map();
+const msgTracker = new Map();
+const strikeTracker = new Map();
+const nukeTracker = new Map();
+const raidAlertCooldown = new Map();
+
+renderSpeed.registerTracker(joinTracker, 120000);
+renderSpeed.registerTracker(msgTracker, 30000);
+renderSpeed.registerTracker(nukeTracker, 60000);
+
+const stats = {
+  joinsChecked: 0,
+  raidsBlocked: 0,
+  punishments: 0,
+  spamDeleted: 0,
+  nukesStopped: 0,
+  lockdowns: 0,
+};
+
+const SUSPICIOUS_PATTERNS = [
+  /discord\.gg\/[a-z0-9-]+/i,
+  /discordapp\.com\/invite\/[a-z0-9-]+/i,
+  /discord\.com\/invite\/[a-z0-9-]+/i,
+  /free\s*nitro/i,
+  /steamcommun[il]ty/i,
+  /discorcl/i,
+  /dlscord/i,
+  /airdrop.*nitro/i,
+  /claim.*nitro/i,
+  /gift.*nitro/i,
+];
+
+const SUSPICIOUS_NAME_PATTERNS = [
+  /discord\.gg/i,
+  /free\s*nitro/i,
+  /hype\s*squad/i,
+  /system\s*admin/i,
+  /discord\s*staff/i,
+  /modmail\s*support/i,
+];
+
+function sha1Short(text) {
+  return crypto.createHash("sha1").update(String(text || "").toLowerCase().trim()).digest("hex").slice(0, 12);
+}
+
+function isWhitelisted(member, cfg) {
+  if (!member) return true;
+  if (member.id === member.client.user.id) return true;
+  if (BOT_OWNER_ID && member.id === BOT_OWNER_ID) return true;
+  if (member.guild && member.id === member.guild.ownerId) return true;
+  if (cfg.whitelistUsers.includes(member.id)) return true;
+  if (member.roles && member.roles.cache) {
+    for (const rId of cfg.whitelistRoles) {
+      if (member.roles.cache.has(rId)) return true;
     }
   }
-  for (const r of roots) walk(r, 0);
-  if (hits.length === 0) return null;
-  hits.sort((a, b) => {
-    const aW = a.toLowerCase().includes("website") ? 0 : 1;
-    const bW = b.toLowerCase().includes("website") ? 0 : 1;
-    if (aW !== bW) return aW - bW;
-    return a.length - b.length;
-  });
-  try { return fs.readFileSync(hits[0], "utf8"); } catch (e) { return null; }
+  return false;
 }
 
-function loadWebHtml() {
-  return renderSpeed.getCachedAsset("index.html", () => {
-    const found = findWebFile(["index.html", "oxygen-web.html", "website.html"]);
-    if (found) return found;
-    return "&lt;!DOCTYPE html&gt;&lt;html&gt;&lt;body style=&#39;background:#07060b;color:#fff;font-family:sans-serif;padding:40px&#39;&gt;&lt;h2&gt;Website file not found&lt;/h2&gt;&lt;p&gt;Place index.html inside src/WebSite/index.html&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;";
-  });
+function isStaffMember(member, cfg) {
+  if (isWhitelisted(member, cfg)) return true;
+  if (!member.permissions) return false;
+  return (
+    member.permissions.has(PermissionFlagsBits.Administrator) ||
+    member.permissions.has(PermissionFlagsBits.ManageGuild)
+  );
 }
 
-function loadWebAsset(fileName) {
-  return renderSpeed.getCachedAsset("asset:" + fileName, () => findWebFile([fileName]));
+async function sendLog(guild, cfg, embed, components = []) {
+  if (!cfg.logChannelId) return null;
+  const ch = guild.channels.cache.get(cfg.logChannelId) || await guild.channels.fetch(cfg.logChannelId).catch(() => null);
+  if (!ch || !ch.isTextBased()) return null;
+  return ch.send({ embeds: [embed], components }).catch(() => null);
+}
+
+function buildRaidControls(guildId) {
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId("ar_unlock:" + guildId)
+      .setLabel("Unlock Server")
+      .setStyle(ButtonStyle.Success),
+    new ButtonBuilder()
+      .setCustomId("ar_lock:" + guildId)
+      .setLabel("Lockdown")
+      .setStyle(ButtonStyle.Danger),
+    new ButtonBuilder()
+      .setCustomId("ar_ban_recent:" + guildId)
+      .setLabel("Ban Flagged Raiders")
+      .setStyle(ButtonStyle.Secondary)
+  );
+}
+
+async function setServerLockdown(guild, cfg, enable, reason) {
+  const everyone = guild.roles.everyone;
+  if (!everyone) return { changed: 0 };
+  let changed = 0;
+
+  if (enable) {
+    if (!cfg.savedOverwrites) cfg.savedOverwrites = {};
+    for (const [, ch] of guild.channels.cache) {
+      if (
+        ch.type === ChannelType.GuildText ||
+        ch.type === ChannelType.GuildAnnouncement ||
+        ch.type === ChannelType.GuildForum
+      ) {
+        const existing = ch.permissionOverwrites.cache.get(everyone.id);
+        if (cfg.savedOverwrites[ch.id] === undefined) {
+          if (existing) {
+            cfg.savedOverwrites[ch.id] = {
+              send: existing.allow.has(PermissionFlagsBits.SendMessages) ? true : existing.deny.has(PermissionFlagsBits.SendMessages) ? false : null,
+              react: existing.allow.has(PermissionFlagsBits.AddReactions) ? true : existing.deny.has(PermissionFlagsBits.AddReactions) ? false : null,
+            };
+          } else {
+            cfg.savedOverwrites[ch.id] = null;
+          }
+        }
+        const ok = await ch.permissionOverwrites
+          .edit(everyone, { SendMessages: false, AddReactions: false }, { reason: reason || "Anti-Raid Lockdown" })
+          .then(() => true)
+          .catch(() => false);
+        if (ok) changed++;
+      }
+    }
+    cfg.lockdownActive = true;
+    stats.lockdowns++;
+    saveConfigs();
+  } else {
+    const saved = cfg.savedOverwrites || {};
+    for (const [, ch] of guild.channels.cache) {
+      if (
+        ch.type === ChannelType.GuildText ||
+        ch.type === ChannelType.GuildAnnouncement ||
+        ch.type === ChannelType.GuildForum
+      ) {
+        const prev = saved[ch.id];
+        const targetPerms = prev && typeof prev === "object"
+          ? { SendMessages: prev.send ?? null, AddReactions: prev.react ?? null }
+          : { SendMessages: null, AddReactions: null };
+        const ok = await ch.permissionOverwrites
+          .edit(everyone, targetPerms, { reason: reason || "Anti-Raid Unlock" })
+          .then(() => true)
+          .catch(() => false);
+        if (ok) changed++;
+      }
+    }
+    cfg.savedOverwrites = {};
+    cfg.lockdownActive = false;
+    saveConfigs();
+  }
+  return { changed };
+}
+
+async function punishMember(member, action, cfg, reason) {
+  if (!member || !member.guild) return "skipped";
+  const me = member.guild.members.me;
+  if (me && member.roles && member.roles.highest && me.roles.highest.position <= member.roles.highest.position) {
+    return "hierarchy_blocked";
+  }
+  try {
+    if (action === "ban" && member.bannable) {
+      await member.ban({ deleteMessageSeconds: 3600, reason });
+      stats.punishments++;
+      return "banned";
+    }
+    if (action === "kick" && member.kickable) {
+      await member.kick(reason);
+      stats.punishments++;
+      return "kicked";
+    }
+    if (action === "quarantine" && cfg.quarantineRoleId) {
+      const role = member.guild.roles.cache.get(cfg.quarantineRoleId);
+      if (role && member.manageable) {
+        await member.roles.add(role, reason);
+        stats.punishments++;
+        return "quarantined";
+      }
+    }
+    if (member.moderatable) {
+      await member.timeout(15 * 60 * 1000, reason);
+      stats.punishments++;
+      return "timed_out";
+    }
+    if (member.kickable) {
+      await member.kick(reason);
+      stats.punishments++;
+      return "kicked";
+    }
+  } catch (_) {
+    return "failed";
+  }
+  return "failed";
+}
+
+function recordRaider(guildId, userId) {
+  let list = recentRaiders.get(guildId);
+  if (!list) {
+    list = [];
+    recentRaiders.set(guildId, list);
+  }
+  list.push({ id: userId, ts: Date.now() });
+  if (list.length > 100) list.shift();
 }
 
 const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMembers,
+    GatewayIntentBits.GuildModeration,
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
-    GatewayIntentBits.GuildMembers,
-    GatewayIntentBits.DirectMessages,
   ],
-  partials: [Partials.Channel],
+  partials: [Partials.GuildMember, Partials.Message, Partials.Channel],
 });
 
-const antiRaid = createAntiRaidEngine({ client, ownerId: OWNER_ID });
-
-client.on("guildMemberAdd", (member) => {
-  antiRaid.onMemberJoin(member).catch(() => {});
+const aiAntiRaid = createAntiRaidEngine({
+  ownerId: BOT_OWNER_ID,
 });
-
-const LEVELS = {
-  light: "LIGHT - Fast / Minimal protection",
-  medium: "MEDIUM - Balanced / Recommended",
-  max: "MAX - Maximum / Heavy protection",
-};
-
-const PRESET_MAP = {
-  light: "Light",
-  medium: "Medium",
-  max: "Strong",
-};
-
-const MODES = {
-  offline: "OFFLINE - Local processing",
-  online: "ONLINE - NovaKey",
-};
-
-const DELIVERY = {
-  here: "Channel - Send in this channel",
-  dm: "DM - Send via direct message",
-};
-
-const sessions = new Map();
-const requestLogs = [];
-const requestMap = new Map();
-const rateBuckets = new Map();
-const apiKeys = new Map();
-
-function sha256(str) {
-  return crypto.createHash("sha256").update(String(str)).digest("hex");
-}
-
-function loadApiKeys() {
-  try {
-    if (fs.existsSync(KEYS_FILE)) {
-      const arr = JSON.parse(fs.readFileSync(KEYS_FILE, "utf8"));
-      if (Array.isArray(arr)) {
-        for (const item of arr) {
-          if (item && item.hash && item.active !== false) {
-            apiKeys.set(item.hash, item);
-          }
-        }
-      }
-    }
-  } catch (e) {}
-  const envKeys = (process.env.OXYGEN_API_KEYS || "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-  envKeys.forEach((rawKey, idx) => {
-    const h = sha256(rawKey);
-    if (!apiKeys.has(h)) {
-      apiKeys.set(h, {
-        id: "env_" + (idx + 1),
-        hash: h,
-        label: "Env Key #" + (idx + 1),
-        discordUserId: "",
-        email: "",
-        createdAt: new Date().toISOString(),
-        uses: 0,
-        active: true,
-      });
-    }
-  });
-}
-
-function saveApiKeys() {
-  try {
-    const list = Array.from(apiKeys.values());
-    fs.writeFileSync(KEYS_FILE, JSON.stringify(list, null, 2), "utf8");
-  } catch (e) {}
-}
-
-loadApiKeys();
-
-function createApiKeyRecord({ label = "Workspace", discordUserId = "", email = "" }) {
-  const rawKey = "oxy_live_" + crypto.randomBytes(18).toString("hex");
-  const hash = sha256(rawKey);
-  const rec = {
-    id: "key_" + crypto.randomBytes(4).toString("hex"),
-    hash,
-    label: String(label).slice(0, 64),
-    discordUserId: String(discordUserId || "").trim(),
-    email: String(email || "").trim(),
-    createdAt: new Date().toISOString(),
-    uses: 0,
-    active: true,
-  };
-  apiKeys.set(hash, rec);
-  saveApiKeys();
-  return { rawKey, rec };
-}
-
-function verifyApiKey(rawKey) {
-  if (!rawKey || typeof rawKey !== "string") return null;
-  const h = sha256(rawKey.trim());
-  const rec = apiKeys.get(h);
-  if (!rec || rec.active === false) return null;
-  return rec;
-}
-
-function recordRequestLog(entry) {
-  requestLogs.unshift(entry);
-  requestMap.set(entry.requestId, entry);
-  if (requestLogs.length > 500) {
-    const removed = requestLogs.pop();
-    if (removed) requestMap.delete(removed.requestId);
-  }
-}
-
-function checkRateLimit(ip, limit = 15, windowMs = 60000) {
-  const now = Date.now();
-  let bucket = rateBuckets.get(ip);
-  if (!bucket || now - bucket.start > windowMs) {
-    bucket = { start: now, count: 0 };
-    rateBuckets.set(ip, bucket);
-  }
-  bucket.count += 1;
-  return bucket.count <= limit;
-}
-
-const ALLOWED_CHANNEL_ID = process.env.ALLOWED_CHANNEL_ID || "";
-const ALLOWED_CHANNEL_NAME = "oxygen-obf";
-function normChannelName(n) {
-  return (n || "").toLowerCase().replace(/[^a-z0-9-]/g, "");
-}
-function isAllowedChannel(channel) {
-  if (!channel || !channel.guild) return true;
-  if (ALLOWED_CHANNEL_ID) return channel.id === ALLOWED_CHANNEL_ID;
-  return normChannelName(channel.name) === ALLOWED_CHANNEL_NAME;
-}
-
-function divider() {
-  return "━━━━━━━━━━━━━━━━━━━━━━";
-}
-
-function getBotAvatar() {
-  return client.user ? client.user.displayAvatarURL() : null;
-}
-
-function cleanTemp(files) {
-  for (const f of files) {
-    try {
-      if (fs.existsSync(f)) fs.unlinkSync(f);
-    } catch (e) {}
-  }
-}
-
-function fetchUrl(url) {
-  return new Promise((resolve, reject) => {
-    const proto = url.startsWith("https") ? https : http;
-    const req = proto.get(url, { timeout: 10000 }, (res) => {
-      if (res.statusCode !== 200) {
-        reject(new Error("Failed to fetch URL: " + res.statusCode));
-        return;
-      }
-      const chunks = [];
-      let size = 0;
-      res.on("data", (chunk) => {
-        size += chunk.length;
-        if (size > MAX_FILE_SIZE) {
-          req.destroy();
-          reject(new Error("File too large (max 1MB)"));
-          return;
-        }
-        chunks.push(chunk);
-      });
-      res.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-      res.on("error", reject);
-    });
-    req.on("error", reject);
-    req.on("timeout", () => {
-      req.destroy();
-      reject(new Error("Request timed out"));
-    });
-  });
-}
-
-function isAllowedRawUrl(url) {
-  return (
-    url.includes("raw.githubusercontent.com") ||
-    url.includes("pastebin.com/raw") ||
-    url.includes("hastebin.com")
-  );
-}
-
-async function resolveCodeFromText(text) {
-  const trimmed = (text || "").trim();
-  if (/^https?:\/\//i.test(trimmed)) {
-    if (!isAllowedRawUrl(trimmed)) {
-      throw new Error("Only raw GitHub, Pastebin, or Hastebin URLs are supported.");
-    }
-    return await fetchUrl(trimmed);
-  }
-  return trimmed;
-}
-
-async function getCodeFromAttachment(attachment) {
-  if (!attachment.name || !attachment.name.endsWith(".lua")) {
-    throw new Error("Only .lua files are supported.");
-  }
-  if (attachment.size > MAX_FILE_SIZE) {
-    throw new Error("File too large (max 1MB).");
-  }
-  const code = await fetchUrl(attachment.url);
-  return { code, fileName: attachment.name };
-}
-
-function obfuscateCode(code, preset, tmpIn, tmpOut, mode) {
-  if (mode !== "online") {
-    const cached = renderSpeed.getCachedBuild(code, preset, mode);
-    if (cached) return Promise.resolve(cached);
-  }
-  const runTask = () => {
-    fs.writeFileSync(tmpIn, code, "utf8");
-    return new Promise((resolve, reject) => {
-      const proc = spawn("lua5.4", [
-        mode === "online" ? "src/NovaKey.lua" : "main.lua",
-        "--preset", preset,
-        "--out", tmpOut,
-        tmpIn,
-      ], { cwd: process.cwd() });
-      let stderr = "";
-      let stdout = "";
-      const timer = setTimeout(() => {
-        proc.kill("SIGKILL");
-        reject(new Error("Obfuscation timed out after 2 minutes. Try a smaller script or LIGHT preset."));
-      }, 120000);
-    proc.stderr.on("data", (d) => { stderr += d; });
-    proc.stdout.on("data", (d) => { stdout += d; });
-    proc.on("error", (e) => { clearTimeout(timer); reject(e); });
-    proc.on("close", (status, signal) => {
-      clearTimeout(timer);
-      if (status !== 0) {
-        const lines = (stderr + "\n" + stdout)
-          .split("\n")
-          .map((line) => line.trim())
-          .filter(Boolean);
-        const errLine = lines.find((line) => /^lua[^:]*:/i.test(line)) || lines.filter((line) => /^error/i.test(line)).pop();
-        const detail = errLine
-          || lines.find((line) => !/^stack traceback:/i.test(line) && !/^\[C\]:/i.test(line))
-          || (signal
-            ? `Obfuscation failed: lua5.4 was killed (${signal}). The machine ran out of memory.`
-            : "Obfuscation failed");
-        reject(new Error(detail.length > 1800 ? detail.slice(0, 1800) + "..." : detail));
-        return;
-      }
-      try {
-        const outCode = fs.readFileSync(tmpOut, "utf8");
-        if (mode !== "online") {
-          renderSpeed.setCachedBuild(code, preset, mode, outCode);
-        }
-        resolve(outCode);
-      } catch (e) {
-        reject(e);
-      }
-    });
-  });
-  };
-  return renderSpeed.runQueued(runTask, code.length);
-}
-
-function processingEmbed(user) {
-  return new EmbedBuilder()
-    .setTitle("OXYGEN  —  PROCESSING")
-    .setDescription("Your file is being processed...\nPlease wait.")
-    .setColor(COLOR_GOLD)
-    .setAuthor({ name: BOT_NAME, iconURL: getBotAvatar() })
-    .setThumbnail(user.displayAvatarURL())
-    .addFields(
-      { name: "User", value: `${user}`, inline: true },
-      { name: "Status", value: "Processing", inline: true },
-      { name: "Note", value: `Server messages will be deleted after ${AUTO_DELETE_DELAY / 1000} seconds.`, inline: false }
-    )
-    .setFooter({ text: "Oxygen Obfuscator" });
-}
-
-function setupEmbed(user, session) {
-  const e = new EmbedBuilder()
-    .setTitle("OXYGEN  —  OBFUSCATOR")
-    .setDescription(`${divider()}\nConfigure your obfuscation below.`)
-    .setColor(COLOR_MAIN)
-    .setAuthor({ name: BOT_NAME, iconURL: getBotAvatar() })
-    .setThumbnail(user.displayAvatarURL())
-    .addFields(
-      { name: "Protection Level", value: session.chosen.level ? LEVELS[session.level] : "Not selected", inline: false },
-      { name: "Execution Mode", value: session.chosen.mode ? MODES[session.mode] : "Not selected", inline: false },
-      { name: "Delivery Method", value: session.chosen.delivery ? DELIVERY[session.delivery] : "Not selected", inline: false }
-    )
-    .setFooter({ text: "Oxygen Obfuscator" });
-  if (session.mode === "online") {
-    e.addFields({ name: "NovaKey", value: "Enabled - runs from the secure server", inline: false });
-  }
-  return e;
-}
-
-function errorEmbed(user, message) {
-  return new EmbedBuilder()
-    .setTitle("OXYGEN  —  ERROR")
-    .setDescription(message)
-    .setColor(COLOR_MAIN)
-    .setAuthor({ name: BOT_NAME, iconURL: getBotAvatar() })
-    .setThumbnail(user.displayAvatarURL())
-    .setFooter({ text: "Oxygen Obfuscator" });
-}
-
-function helpEmbed() {
-  return new EmbedBuilder()
-    .setTitle("OXYGEN  —  OBFUSCATOR")
-    .setDescription(`${divider()}\nObfuscate your scripts with full control over level, mode and delivery.`)
-    .setColor(COLOR_MAIN)
-    .setAuthor({ name: BOT_NAME, iconURL: getBotAvatar() })
-    .setThumbnail(getBotAvatar())
-    .addFields(
-      { name: "Slash Commands", value: "/obfuscator - Open obfuscator panel\n/obf - Shortcut\n/apikey - Manage API keys (Admin)\n/help - This menu", inline: false },
-      { name: "Prefix Commands", value: "!obf / .obf / !obfuscator / .obfuscator\n!help / .help\n\nExample:\n!obf + attach file\n!obf print(\"hello\")\n!obf https://raw.githubusercontent.com/...", inline: false },
-      { name: "Protection Levels", value: "LIGHT - Fast\nMEDIUM - Balanced\nMAX - Maximum", inline: true },
-      { name: "Execution Modes", value: "OFFLINE - Without NovaKey\nONLINE - NovaKey", inline: true },
-      { name: "Delivery", value: "Channel / DM", inline: true },
-      { name: "Privacy", value: `Server messages are deleted after ${AUTO_DELETE_DELAY / 1000} seconds. DM results are never deleted.`, inline: false }
-    )
-    .setFooter({ text: "Oxygen Obfuscator" });
-}
-
-function doneEmbed(user, level, mode, filename, delivery = "here") {
-  const note = delivery === "dm"
-    ? `Server messages will be deleted after ${AUTO_DELETE_DELAY / 1000} seconds. Your DM will NOT be deleted.`
-    : `Messages will be deleted after ${AUTO_DELETE_DELAY / 1000} seconds.`;
-  return new EmbedBuilder()
-    .setTitle("OXYGEN  —  READY")
-    .setDescription("Your file is ready.")
-    .setColor(COLOR_GOLD)
-    .setAuthor({ name: BOT_NAME, iconURL: getBotAvatar() })
-    .setThumbnail(user.displayAvatarURL())
-    .addFields(
-      { name: "Level", value: level.toUpperCase(), inline: true },
-      { name: "Mode", value: mode.toUpperCase(), inline: true },
-      { name: "File", value: filename, inline: false },
-      { name: "Note", value: note, inline: false }
-    )
-    .setFooter({ text: "Oxygen Obfuscator" });
-}
-
-function buildComponents(sessionId, session, disabled = false) {
-  const ready = session.chosen.level && session.chosen.mode && session.chosen.delivery;
-  const levelRow = new ActionRowBuilder().addComponents(
-    new StringSelectMenuBuilder()
-      .setCustomId(`level_${sessionId}`)
-      .setPlaceholder("Protection Level")
-      .setDisabled(disabled)
-      .addOptions([
-        { label: "LIGHT", description: "Fast / Minimal protection", value: "light", default: session.level === "light" },
-        { label: "MEDIUM", description: "Balanced / Recommended", value: "medium", default: session.level === "medium" },
-        { label: "MAX", description: "Maximum / Heavy protection", value: "max", default: session.level === "max" },
-      ])
-  );
-  const modeRow = new ActionRowBuilder().addComponents(
-    new StringSelectMenuBuilder()
-      .setCustomId(`mode_${sessionId}`)
-      .setPlaceholder("Execution Mode")
-      .setDisabled(disabled)
-      .addOptions([
-        { label: "OFFLINE", description: "Without NovaKey", value: "offline", default: session.mode === "offline" },
-        { label: "ONLINE", description: "NovaKey", value: "online", default: session.mode === "online" },
-      ])
-  );
-  const deliveryRow = new ActionRowBuilder().addComponents(
-    new StringSelectMenuBuilder()
-      .setCustomId(`delivery_${sessionId}`)
-      .setPlaceholder("Delivery Method")
-      .setDisabled(disabled)
-      .addOptions([
-        { label: "Channel", description: "Send in this channel", value: "here", default: session.delivery === "here" },
-        { label: "DM", description: "Send via direct message", value: "dm", default: session.delivery === "dm" },
-      ])
-  );
-  const buttonRow = new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId(`obfuscate_${sessionId}`)
-      .setLabel("Obfuscate")
-      .setStyle(ButtonStyle.Primary)
-      .setDisabled(disabled || !ready),
-    new ButtonBuilder()
-      .setCustomId(`cancel_${sessionId}`)
-      .setLabel("Cancel")
-      .setStyle(ButtonStyle.Danger)
-      .setDisabled(disabled)
-  );
-  return [levelRow, modeRow, deliveryRow, buttonRow];
-}
-
-function deleteAfter(messages) {
-  setTimeout(() => {
-    for (const m of messages) {
-      if (!m) continue;
-      m.delete().catch(() => {});
-    }
-  }, AUTO_DELETE_DELAY);
-}
-
-function makeSessionId() {
-  return Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
-}
 
 const commands = [
   new SlashCommandBuilder()
-    .setName("obfuscator")
-    .setDescription("Open Oxygen Obfuscator panel")
-    .addAttachmentOption(o => o.setName("file").setDescription("File to obfuscate").setRequired(false))
-    .addStringOption(o => o.setName("code").setDescription("Paste code or a raw URL").setRequired(false)),
-  new SlashCommandBuilder()
-    .setName("obf")
-    .setDescription("Shortcut for /obfuscator")
-    .addAttachmentOption(o => o.setName("file").setDescription("File to obfuscate").setRequired(false))
-    .addStringOption(o => o.setName("code").setDescription("Paste code or a raw URL").setRequired(false)),
-  new SlashCommandBuilder()
-    .setName("apikey")
-    .setDescription("Manage Oxygen API keys")
-    .addSubcommand(s =>
-      s.setName("create")
-        .setDescription("Generate a new Pro API key")
-        .addStringOption(o => o.setName("label").setDescription("Workspace label").setRequired(false))
-        .addUserOption(o => o.setName("user").setDescription("Link Discord user for DM").setRequired(false))
+    .setName("antiraid")
+    .setDescription("Manage Anti-Raid & Anti-Nuke protection")
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+    .addSubcommand((sub) =>
+      sub.setName("status").setDescription("Show Anti-Raid status, thresholds, and live statistics")
     )
-    .addSubcommand(s => s.setName("list").setDescription("List provisioned API keys"))
-    .addSubcommand(s =>
-      s.setName("revoke")
-        .setDescription("Revoke an API key by ID or raw key")
-        .addStringOption(o => o.setName("target").setDescription("Key ID or oxy_live_...").setRequired(true))
+    .addSubcommand((sub) =>
+      sub
+        .setName("toggle")
+        .setDescription("Enable or disable Anti-Raid protection")
+        .addBooleanOption((o) => o.setName("enabled").setDescription("Turn protection on or off").setRequired(true))
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("setup")
+        .setDescription("Configure log channel, quarantine role, punishment, and auto-lockdown")
+        .addChannelOption((o) =>
+          o
+            .setName("log_channel")
+            .setDescription("Channel for raid & nuke alerts")
+            .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
+            .setRequired(false)
+        )
+        .addRoleOption((o) => o.setName("quarantine_role").setDescription("Role assigned when action is quarantine").setRequired(false))
+        .addStringOption((o) =>
+          o
+            .setName("raid_action")
+            .setDescription("Action to take against detected raiders")
+            .addChoices(
+              { name: "Kick", value: "kick" },
+              { name: "Ban", value: "ban" },
+              { name: "Quarantine Role", value: "quarantine" },
+              { name: "Timeout (15m)", value: "timeout" }
+            )
+            .setRequired(false)
+        )
+        .addBooleanOption((o) => o.setName("auto_lockdown").setDescription("Lock channels automatically during a raid").setRequired(false))
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("thresholds")
+        .setDescription("Customize raid, spam, and anti-nuke thresholds")
+        .addIntegerOption((o) => o.setName("join_count").setDescription("Max joins in window (2-50)").setMinValue(2).setMaxValue(50))
+        .addIntegerOption((o) => o.setName("join_seconds").setDescription("Join window in seconds (3-60)").setMinValue(3).setMaxValue(60))
+        .addIntegerOption((o) => o.setName("min_age_hours").setDescription("Minimum account age in hours (0-720)").setMinValue(0).setMaxValue(720))
+        .addIntegerOption((o) => o.setName("spam_count").setDescription("Max messages per 5s (3-20)").setMinValue(3).setMaxValue(20))
+        .addIntegerOption((o) => o.setName("mention_limit").setDescription("Max mentions per message (2-25)").setMinValue(2).setMaxValue(25))
+        .addIntegerOption((o) => o.setName("nuke_limit").setDescription("Max destructive actions per 15s (2-15)").setMinValue(2).setMaxValue(15))
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("lockdown")
+        .setDescription("Manually lock or unlock all text channels")
+        .addBooleanOption((o) => o.setName("active").setDescription("true = lock, false = unlock").setRequired(true))
+        .addStringOption((o) => o.setName("reason").setDescription("Reason for lockdown/unlock").setRequired(false))
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("whitelist")
+        .setDescription("Add, remove, or list whitelisted users and roles")
+        .addStringOption((o) =>
+          o
+            .setName("mode")
+            .setDescription("Operation")
+            .addChoices({ name: "Add", value: "add" }, { name: "Remove", value: "remove" }, { name: "List", value: "list" })
+            .setRequired(true)
+        )
+        .addUserOption((o) => o.setName("user").setDescription("Target user").setRequired(false))
+        .addRoleOption((o) => o.setName("role").setDescription("Target role").setRequired(false))
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("purge-raiders")
+        .setDescription("Ban flagged raiders from the current session")
+        .addIntegerOption((o) => o.setName("minutes").setDescription("Lookback window in minutes (1-60)").setMinValue(1).setMaxValue(60))
+    )
+    .addSubcommand((sub) =>
+      sub.setName("speed").setDescription("Show Anti-Raid Render Speed cache and latency metrics")
     ),
-  new SlashCommandBuilder()
-    .setName("help")
-    .setDescription("Show Oxygen Obfuscator commands"),
-].map(c => c.toJSON());
+];
+
+async function registerSlashCommands() {
+  if (!client.user) return;
+  const rest = new REST({ version: "10" }).setToken(TOKEN);
+  const body = commands.map((c) => c.toJSON());
+  await rest.put(Routes.applicationCommands(client.user.id), { body });
+}
 
 client.once("ready", async () => {
-  console.log(`Logged in as ${client.user.tag} - ${BOT_NAME}`);
   try {
-    const rest = new REST({ version: "10" }).setToken(TOKEN);
-    const data = await rest.put(Routes.applicationCommands(client.user.id), { body: commands });
-    console.log(`Synced ${data.length} commands`);
-  } catch (e) {
-    console.log("Sync error:", e);
-  }
+    await registerSlashCommands();
+  } catch (_) {}
+  console.log("[Anti-Raid] Online as " + client.user.tag + " | Guilds: " + client.guilds.cache.size);
 });
 
-client.on("interactionCreate", async (interaction) => {
-  if (interaction.isChatInputCommand() && interaction.commandName === "apikey") {
-    const isAdmin = interaction.memberPermissions?.has(PermissionFlagsBits.Administrator) ||
-      (OWNER_ID && interaction.user.id === OWNER_ID);
-    if (!isAdmin) {
-      await interaction.reply({ content: "You do not have permission to manage API keys.", ephemeral: true });
-      return;
-    }
-    const sub = interaction.options.getSubcommand();
-    if (sub === "create") {
-      const label = interaction.options.getString("label") || "Discord Key";
-      const targetUser = interaction.options.getUser("user");
-      const { rawKey, rec } = createApiKeyRecord({
-        label,
-        discordUserId: targetUser ? targetUser.id : "",
-      });
-      await interaction.reply({
-        content: `API Key Created\nID: \`${rec.id}\`\nLabel: **${rec.label}**\nKey: \`${rawKey}\`\nKeep this key secret.`,
-        ephemeral: true,
-      });
-      return;
-    }
-    if (sub === "list") {
-      const rows = Array.from(apiKeys.values()).map((k) =>
-        `• \`${k.id}\` | **${k.label}** | uses: ${k.uses} | active: ${k.active !== false}`
-      );
-      await interaction.reply({
-        content: rows.length ? rows.join("\n").slice(0, 1900) : "No API keys provisioned.",
-        ephemeral: true,
-      });
-      return;
-    }
-    if (sub === "revoke") {
-      const target = interaction.options.getString("target").trim();
-      let found = null;
-      const byHash = apiKeys.get(sha256(target));
-      if (byHash) {
-        found = byHash;
-      } else {
-        for (const rec of apiKeys.values()) {
-          if (rec.id === target) {
-            found = rec;
-            break;
-          }
-        }
-      }
-      if (!found) {
-        await interaction.reply({ content: "API key not found.", ephemeral: true });
-        return;
-      }
-      found.active = false;
-      saveApiKeys();
-      await interaction.reply({ content: `Revoked API key \`${found.id}\` (${found.label}).`, ephemeral: true });
-      return;
-    }
-  }
+client.on("guildMemberAdd", async (member) => {
+  const guild = member.guild;
+  const cfg = getGuildConfig(guild.id);
+  if (!cfg.enabled) return;
 
-  if (!isAllowedChannel(interaction.channel)) return;
-  if (interaction.isChatInputCommand()) {
-    if (interaction.commandName === "help") {
-      await interaction.reply({ embeds: [helpEmbed()] });
-      return;
+  stats.joinsChecked++;
+  const now = Date.now();
+  const windowMs = cfg.joinWindowSec * 1000;
+
+  let joins = joinTracker.get(guild.id);
+  if (!joins) {
+    joins = [];
+    joinTracker.set(guild.id, joins);
+  }
+  const prefix = (member.user.username || "").slice(0, 4).toLowerCase();
+  joins.push({ ts: now, id: member.id, prefix, tag: member.user.tag });
+  renderSpeed.pruneWindow(joins, now - windowMs);
+
+  const accountAgeHours = (now - member.user.createdTimestamp) / 3600000;
+  const isSuspiciousName = SUSPICIOUS_NAME_PATTERNS.some((rx) => rx.test(member.user.username || ""));
+  const samePrefixCount = joins.filter((x) => x.prefix === prefix).length;
+  const isRaidBurst = joins.length >= cfg.joinThreshold;
+
+  if (!isWhitelisted(member, cfg) && (isRaidBurst || (cfg.minAccountAgeHours > 0 && accountAgeHours < cfg.minAccountAgeHours && joins.length >= 3) || samePrefixCount >= 4 || isSuspiciousName)) {
+    const reasons = [];
+    if (isRaidBurst) reasons.push("Join burst (" + joins.length + "/" + cfg.joinWindowSec + "s)");
+    if (accountAgeHours < cfg.minAccountAgeHours) reasons.push("Fresh account (" + Math.max(0, accountAgeHours).toFixed(1) + "h)");
+    if (samePrefixCount >= 4) reasons.push("Patterned raid names (" + samePrefixCount + "x)");
+    if (isSuspiciousName) reasons.push("Suspicious username");
+
+    const reasonText = "[Anti-Raid] " + reasons.join(" | ");
+    stats.raidsBlocked++;
+    recordRaider(guild.id, member.id);
+
+    const outcome = await renderSpeed.runAction(() => punishMember(member, cfg.raidAction, cfg, reasonText), 1);
+
+    if (isRaidBurst && cfg.autoLockdown && !cfg.lockdownActive) {
+      await renderSpeed.runAction(() => setServerLockdown(guild, cfg, true, "Auto-Lockdown: Join raid detected"), 0);
     }
-    if (interaction.commandName === "obfuscator" || interaction.commandName === "obf") {
-      let codeText = interaction.options.getString("code") || "";
-      let fileName = "script.lua";
-      const file = interaction.options.getAttachment("file");
-      if (file) {
-        try {
-          const r = await getCodeFromAttachment(file);
-          codeText = r.code;
-          fileName = r.fileName;
-        } catch (e) {
-          await interaction.reply({ embeds: [errorEmbed(interaction.user, e.message)], ephemeral: true });
-          return;
-        }
-      } else if (codeText) {
-        try {
-          codeText = await resolveCodeFromText(codeText);
-        } catch (e) {
-          await interaction.reply({ embeds: [errorEmbed(interaction.user, e.message)], ephemeral: true });
-          return;
+
+    const lastAlert = raidAlertCooldown.get(guild.id) || 0;
+    if (now - lastAlert > 15000 || !isRaidBurst) {
+      raidAlertCooldown.set(guild.id, now);
+      const embed = new EmbedBuilder()
+        .setTitle("Anti-Raid Triggered")
+        .setColor(COLOR_ACCENT)
+        .addFields(
+          { name: "Member", value: member.user.tag + " (`" + member.id + "`)", inline: true },
+          { name: "Action", value: outcome.toUpperCase(), inline: true },
+          { name: "Lockdown", value: cfg.lockdownActive ? "ACTIVE" : "OFF", inline: true },
+          { name: "Triggers", value: reasons.join(", "), inline: false }
+        )
+        .setTimestamp();
+      await sendLog(guild, cfg, embed, [buildRaidControls(guild.id)]);
+    }
+
+    if (isRaidBurst && joins.length === cfg.joinThreshold) {
+      for (const recent of joins) {
+        if (recent.id === member.id) continue;
+        const m = guild.members.cache.get(recent.id);
+        if (m && !isWhitelisted(m, cfg)) {
+          recordRaider(guild.id, m.id);
+          await renderSpeed.runAction(() => punishMember(m, cfg.raidAction, cfg, "[Anti-Raid] Part of join burst"), 1);
         }
       }
-      if (!codeText) codeText = "print('hello')";
-      if (codeText.length > MAX_FILE_SIZE) {
-        await interaction.reply({ embeds: [errorEmbed(interaction.user, "Code too large (max 1MB).")], ephemeral: true });
-        return;
-      }
-      const sessionId = makeSessionId();
-      const session = { authorId: interaction.user.id, codeText, fileName, level: "medium", mode: "offline", delivery: "here", chosen: { level: true, mode: true, delivery: true }, originalMessage: null };
-      sessions.set(sessionId, session);
-      await interaction.reply({
-        embeds: [setupEmbed(interaction.user, session)],
-        components: buildComponents(sessionId, session),
-      });
-      return;
     }
     return;
   }
 
-  if (interaction.isStringSelectMenu()) {
-    const [type, sessionId] = interaction.customId.split("_");
-    const session = sessions.get(sessionId);
-    if (!session) {
-      await interaction.reply({ content: "This panel expired. Run /obf again.", ephemeral: true });
-      return;
-    }
-    if (interaction.user.id !== session.authorId) {
-      await interaction.reply({ content: "This panel belongs to another user.", ephemeral: true });
-      return;
-    }
-    const value = interaction.values[0];
-    if (type === "level") { session.level = value; session.chosen.level = true; }
-    if (type === "mode") { session.mode = value; session.chosen.mode = true; }
-    if (type === "delivery") { session.delivery = value; session.chosen.delivery = true; }
-    await interaction.update({
-      embeds: [setupEmbed(interaction.user, session)],
-      components: buildComponents(sessionId, session),
-    });
-    return;
-  }
-
-  if (interaction.isButton()) {
-    let [type, sessionId] = interaction.customId.split("_");
-    const session = sessions.get(sessionId);
-    if (!session) {
-      await interaction.reply({ content: "This panel expired. Run /obf again.", ephemeral: true });
-      return;
-    }
-    if (interaction.user.id !== session.authorId) {
-      await interaction.reply({ content: "This panel belongs to another user.", ephemeral: true });
-      return;
-    }
-    if (type === "nkdecline") {
-      const e = new EmbedBuilder()
-        .setTitle("OXYGEN  —  CANCELLED")
-        .setDescription("The obfuscation process has been cancelled")
-        .setColor(COLOR_MAIN)
-        .setThumbnail(interaction.user.displayAvatarURL());
-      await interaction.update({ embeds: [e], components: buildComponents(sessionId, session, true) });
-      sessions.delete(sessionId);
-      return;
-    }
-    if (type === "nkaccept") {
-      session.nkConfirmed = true;
-      type = "obfuscate";
-    }
-    if (type === "cancel") {
-      const e = new EmbedBuilder()
-        .setTitle("OXYGEN  —  CANCELLED")
-        .setDescription("Operation cancelled.")
-        .setColor(COLOR_MAIN)
-        .setThumbnail(interaction.user.displayAvatarURL());
-      await interaction.update({ embeds: [e], components: buildComponents(sessionId, session, true) });
-      sessions.delete(sessionId);
-      return;
-    }
-    if (type === "obfuscate") {
-      if (!(session.chosen.level && session.chosen.mode && session.chosen.delivery)) {
-        await interaction.reply({ content: "Choose a protection level, a mode and a delivery method first.", ephemeral: true });
-        return;
-      }
-      if (session.mode === "online" && !session.nkConfirmed) {
-        const e = new EmbedBuilder()
-          .setTitle("OXYGEN  —  NOVAKEY WARNING")
-          .setDescription("Online mode runs your script through the Nova Key server. If anything happens to the server, your script will stop working in Roblox.\n\nBy continuing you confirm you take responsibility and Oxygen is not liable for any downtime.")
-          .setColor(COLOR_GOLD)
-          .setThumbnail(interaction.user.displayAvatarURL());
-        const row = new ActionRowBuilder().addComponents(
-          new ButtonBuilder().setCustomId(`nkaccept_${sessionId}`).setLabel("Yes, I understand").setStyle(ButtonStyle.Success),
-          new ButtonBuilder().setCustomId(`nkdecline_${sessionId}`).setLabel("No, cancel").setStyle(ButtonStyle.Danger),
-        );
-        await interaction.update({ embeds: [e], components: [row] });
-        return;
-      }
-      await interaction.update({
-        embeds: [processingEmbed(interaction.user)],
-        components: buildComponents(sessionId, session, true),
-      });
-      const procMsg = interaction.message;
-      const tmpId = Date.now() + "_" + Math.random().toString(36).slice(2);
-      const tmpIn = path.join(TEMP_DIR, tmpId + ".lua");
-      const tmpOut = path.join(TEMP_DIR, tmpId + ".obfuscated.lua");
-      let result;
-      try {
-        const preset = PRESET_MAP[session.level] || "Medium";
-        result = await obfuscateCode(session.codeText, preset, tmpIn, tmpOut, session.mode);
-      } catch (e) {
-        await interaction.followUp({ embeds: [errorEmbed(interaction.user, e.message)], ephemeral: true });
-        sessions.delete(sessionId);
-        cleanTemp([tmpIn, tmpOut]);
-        return;
-      }
-      cleanTemp([tmpIn, tmpOut]);
-      const outName = `oxygen_${session.level}_${session.fileName}`;
-      const file = new AttachmentBuilder(Buffer.from(result, "utf8"), { name: outName });
-      const done = doneEmbed(interaction.user, session.level, session.mode, outName, session.delivery);
-      const toDelete = [];
-      if (session.originalMessage) toDelete.push(session.originalMessage);
-      if (procMsg) toDelete.push(procMsg);
-      if (session.delivery === "dm") {
-        try {
-          await interaction.user.send({ embeds: [done], files: [file] });
-          await interaction.followUp({ content: `Result sent to your DM, ${interaction.user}.`, ephemeral: true });
-        } catch {
-          await interaction.followUp({ content: "Could not send DM. Please open your DMs and try again.", ephemeral: true });
-          sessions.delete(sessionId);
-          return;
-        }
-      } else {
-        const resultMsg = await interaction.followUp({ embeds: [done], files: [file] });
-        toDelete.push(resultMsg);
-      }
-      deleteAfter(toDelete);
-      sessions.delete(sessionId);
-      return;
-    }
-  }
+  await aiAntiRaid.onMemberJoin(member, cfg.logChannelId).catch(() => {});
 });
 
 client.on("messageCreate", async (message) => {
-  if (message.author.bot) return;
-  if (message.guild) {
-    const punished = await antiRaid.onMessage(message).catch(() => false);
-    if (punished) return;
+  if (!message || !message.guild || !message.author || message.author.bot) return;
+
+  const contentRaw = String(message.content || "").trim();
+  const contentLower = contentRaw.toLowerCase();
+  if (contentLower.startsWith("!antiraid") || contentLower.startsWith(".antiraid")) {
+    const cfg = getGuildConfig(message.guild.id);
+    if (!isStaffMember(message.member, cfg)) return;
+    const args = contentRaw.split(/\s+/).slice(1);
+    const sub = (args[0] || "status").toLowerCase();
+
+    if (sub === "on" || sub === "enable") {
+      cfg.enabled = true;
+      aiAntiRaid.setEnabled(true);
+      saveConfigs();
+      return void message.reply("Anti-Raid protection is now **ENABLED**.");
+    }
+    if (sub === "off" || sub === "disable") {
+      cfg.enabled = false;
+      aiAntiRaid.setEnabled(false);
+      saveConfigs();
+      return void message.reply("Anti-Raid protection is now **DISABLED**.");
+    }
+    if (sub === "lock" || sub === "lockdown") {
+      const res = await setServerLockdown(message.guild, cfg, true, "Manual lockdown by " + message.author.tag);
+      return void message.reply("Server locked down (`" + res.changed + "` channels updated).");
+    }
+    if (sub === "unlock") {
+      const res = await setServerLockdown(message.guild, cfg, false, "Manual unlock by " + message.author.tag);
+      return void message.reply("Server unlocked (`" + res.changed + "` channels restored).");
+    }
+    if (sub === "speed") {
+      const sp = renderSpeed.getAntiRaidSpeedStats();
+      const embed = new EmbedBuilder()
+        .setTitle("Anti-Raid Render Speed")
+        .setColor(COLOR_PRIMARY)
+        .addFields(
+          { name: "Environment", value: sp.isRender ? "Render" : "Standard", inline: true },
+          { name: "Event Loop Lag", value: sp.eventLoopLagMs + " ms", inline: true },
+          { name: "Memory RSS", value: sp.rssMB + " MB", inline: true },
+          { name: "Verdict Cache", value: sp.verdictCacheSize + " entries (" + sp.metrics.verdictHits + " hits)", inline: true },
+          { name: "Queue", value: sp.activeActions + "/" + sp.maxConcurrent + " active (" + sp.queueDepth + " waiting)", inline: true }
+        )
+        .setTimestamp();
+      return void message.reply({ embeds: [embed] });
+    }
+    if (sub === "purge") {
+      const mins = Math.max(1, Math.min(60, Number(args[1]) || 15));
+      const cutoff = Date.now() - mins * 60 * 1000;
+      const list = (recentRaiders.get(message.guild.id) || []).filter((x) => x.ts >= cutoff);
+      if (list.length === 0) {
+        return void message.reply("No flagged raiders recorded in the last " + mins + " minutes.");
+      }
+      let count = 0;
+      for (const item of list) {
+        const ok = await message.guild.members
+          .ban(item.id, { deleteMessageSeconds: 3600, reason: "Purged raider by " + message.author.tag })
+          .then(() => true)
+          .catch(() => false);
+        if (ok) count++;
+      }
+      recentRaiders.set(message.guild.id, []);
+      return void message.reply("Purged (banned) `" + count + "` flagged raiders from the last " + mins + " minutes.");
+    }
+    if (sub === "help") {
+      return void message.reply(
+        "**Anti-Raid Commands**\n" +
+        "`!antiraid status` | `!antiraid on` | `!antiraid off`\n" +
+        "`!antiraid lock` | `!antiraid unlock` | `!antiraid purge [mins]` | `!antiraid speed`\n" +
+        "Slash commands: `/antiraid ...`"
+      );
+    }
+
+    const aiSt = aiAntiRaid.getStatus();
+    const embed = new EmbedBuilder()
+      .setTitle("Anti-Raid Status")
+      .setColor(cfg.enabled ? COLOR_OK : COLOR_WARN)
+      .addFields(
+        { name: "Protection", value: cfg.enabled ? "ENABLED" : "DISABLED", inline: true },
+        { name: "Lockdown", value: cfg.lockdownActive ? "ACTIVE" : "OFF", inline: true },
+        { name: "AI Engine", value: aiSt.aiMode, inline: true },
+        { name: "Blocked Raids", value: String(stats.raidsBlocked), inline: true },
+        { name: "Spam Deleted", value: String(stats.spamDeleted), inline: true },
+        { name: "Nukes Stopped", value: String(stats.nukesStopped), inline: true }
+      )
+      .setTimestamp();
+    return void message.reply({ embeds: [embed] });
   }
-  const rawLower = message.content.trim().toLowerCase();
-  if (rawLower.startsWith("!antiraid") || rawLower.startsWith(".antiraid")) {
-    const isAdmin = message.author.id === OWNER_ID || (message.member && message.member.permissions && message.member.permissions.has(PermissionFlagsBits.Administrator));
-    if (!isAdmin) return;
-    const arg = rawLower.split(/\s+/)[1] || "status";
-    if (arg === "on") {
-      antiRaid.setEnabled(true);
-      await message.reply("AI Anti-Raid is now **ENABLED**.");
-      return;
-    }
-    if (arg === "off") {
-      antiRaid.setEnabled(false);
-      await message.reply("AI Anti-Raid is now **DISABLED**.");
-      return;
-    }
-    const st = antiRaid.getStatus();
-    await message.reply(`**AI Anti-Raid:** ${st.enabled ? "ENABLED" : "DISABLED"} | Engine: \`${st.aiMode}\` | Evaluated: ${st.stats.evaluated} | Punishments: ${st.stats.punishments} (Ban: ${st.stats.bans}, Kick: ${st.stats.kicks}, Timeout: ${st.stats.timeouts}, Warn: ${st.stats.warns})`);
+
+  if (!message.member) return;
+  const cfg = getGuildConfig(message.guild.id);
+  if (!cfg.enabled) return;
+  if (isStaffMember(message.member, cfg)) return;
+
+  const now = Date.now();
+  const key = message.guild.id + ":" + message.author.id;
+  let list = msgTracker.get(key);
+  if (!list) {
+    list = [];
+    msgTracker.set(key, list);
+  }
+  const hash = sha1Short(message.content || "");
+  list.push({ ts: now, hash });
+  renderSpeed.pruneWindow(list, now - cfg.spamWindowSec * 1000);
+
+  const dupCount = hash ? list.filter((x) => x.hash === hash).length : 0;
+  const mentionCount =
+    (message.mentions.users ? message.mentions.users.size : 0) +
+    (message.mentions.roles ? message.mentions.roles.size : 0);
+  const everyonePing = Boolean(message.mentions.everyone);
+  const content = String(message.content || "");
+  const hasSuspiciousLink = SUSPICIOUS_PATTERNS.some((rx) => rx.test(content));
+
+  const triggers = [];
+  if (list.length >= cfg.spamThreshold) triggers.push("Flood (" + list.length + "/" + cfg.spamWindowSec + "s)");
+  if (dupCount >= 3) triggers.push("Duplicate spam (" + dupCount + "x)");
+  if (mentionCount >= cfg.mentionLimit) triggers.push("Mass mentions (" + mentionCount + ")");
+  if (everyonePing) triggers.push("Unauthorized @everyone/@here");
+  if (hasSuspiciousLink) triggers.push("Suspicious invite or phishing link");
+
+  if (triggers.length === 0) {
+    await aiAntiRaid.onMessage(message, cfg.logChannelId).catch(() => {});
     return;
   }
-  if (!isAllowedChannel(message.channel)) return;
-  const content = message.content.trim();
-  const lower = content.toLowerCase();
-  if (lower === "!help" || lower === ".help") {
-    await message.reply({ embeds: [helpEmbed()] });
-    return;
-  }
-  const isObf = lower === "!obf" || lower === ".obf" ||
-    lower.startsWith("!obf ") || lower.startsWith(".obf ") ||
-    lower === "!obfuscator" || lower === ".obfuscator" ||
-    lower.startsWith("!obfuscator ") || lower.startsWith(".obfuscator ");
-  if (!isObf) return;
 
-  let codeText = "";
-  let fileName = "script.lua";
-  const parts = content.split(" ");
-  if (parts.length > 1) {
-    codeText = content.slice(parts[0].length).trim();
-    codeText = codeText.replace(/^```lua\n?/i, "").replace(/^```\n?/, "").replace(/```$/, "").trim();
+  if (message.deletable) {
+    await message.delete().catch(() => {});
+    stats.spamDeleted++;
   }
 
-  if (message.attachments.size > 0) {
-    const att = message.attachments.first();
-    try {
-      const r = await getCodeFromAttachment(att);
-      codeText = r.code;
-      fileName = r.fileName;
-    } catch (e) {
-      await message.reply(e.message);
-      return;
-    }
-  } else if (codeText) {
-    try {
-      codeText = await resolveCodeFromText(codeText);
-    } catch (e) {
-      await message.reply(e.message);
-      return;
-    }
+  const strikes = (strikeTracker.get(key) || 0) + 1;
+  strikeTracker.set(key, strikes);
+
+  let actionTaken = "warned";
+  if (strikes >= 3 || everyonePing || hasSuspiciousLink || mentionCount >= cfg.mentionLimit + 3) {
+    recordRaider(message.guild.id, message.author.id);
+    const punish = strikes >= 4 ? "ban" : strikes >= 3 ? cfg.raidAction : "timeout";
+    actionTaken = await renderSpeed.runAction(() => punishMember(message.member, punish, cfg, "[Anti-Spam] " + triggers.join(" | ")), 1);
+  } else if (message.member.moderatable) {
+    await message.member.timeout(5 * 60 * 1000, "[Anti-Spam] " + triggers.join(" | ")).catch(() => {});
+    actionTaken = "timed_out (5m)";
+    stats.punishments++;
   }
 
-  if (!codeText) codeText = "print('hello')";
-  if (codeText.length > MAX_FILE_SIZE) {
-    await message.reply("Code too large (max 1MB).");
-    return;
-  }
-
-  const sessionId = makeSessionId();
-  const session = { authorId: message.author.id, codeText, fileName, level: "medium", mode: "offline", delivery: "here", chosen: { level: true, mode: true, delivery: true }, originalMessage: message };
-  sessions.set(sessionId, session);
-  await message.reply({
-    embeds: [setupEmbed(message.author, session)],
-    components: buildComponents(sessionId, session),
-  });
+  const embed = new EmbedBuilder()
+    .setTitle("Anti-Spam / Raid Message Blocked")
+    .setColor(COLOR_WARN)
+    .addFields(
+      { name: "User", value: message.author.tag + " (`" + message.author.id + "`)", inline: true },
+      { name: "Channel", value: "<#" + message.channel.id + ">", inline: true },
+      { name: "Action", value: actionTaken.toUpperCase() + " (Strike " + strikes + ")", inline: true },
+      { name: "Triggers", value: triggers.join(", "), inline: false }
+    )
+    .setTimestamp();
+  await sendLog(message.guild, cfg, embed);
 });
 
+async function handleNukeEvent(guild, auditType, actionLabel) {
+  if (!guild) return;
+  const cfg = getGuildConfig(guild.id);
+  if (!cfg.enabled || !cfg.antiNukeEnabled) return;
+
+  const logs = await guild.fetchAuditLogs({ type: auditType, limit: 1 }).catch(() => null);
+  const entry = logs && logs.entries ? logs.entries.first() : null;
+  if (!entry || !entry.executor) return;
+  if (Date.now() - entry.createdTimestamp > 10000) return;
+
+  const executorId = entry.executor.id;
+  if (executorId === client.user.id || executorId === guild.ownerId || executorId === BOT_OWNER_ID) return;
+  if (cfg.whitelistUsers.includes(executorId)) return;
+
+  const member = guild.members.cache.get(executorId) || await guild.members.fetch(executorId).catch(() => null);
+  if (member && isWhitelisted(member, cfg)) return;
+
+  const now = Date.now();
+  const key = guild.id + ":" + executorId;
+  let arr = nukeTracker.get(key);
+  if (!arr) {
+    arr = [];
+    nukeTracker.set(key, arr);
+  }
+  arr.push({ ts: now, action: actionLabel });
+  renderSpeed.pruneWindow(arr, now - cfg.nukeWindowSec * 1000);
+
+  if (arr.length >= cfg.nukeThreshold) {
+    stats.nukesStopped++;
+    let stripped = false;
+    if (member && member.manageable) {
+      const dangerous = member.roles.cache.filter(
+        (r) =>
+          r.id !== guild.id &&
+          !r.managed &&
+          (r.permissions.has(PermissionFlagsBits.Administrator) ||
+            r.permissions.has(PermissionFlagsBits.ManageGuild) ||
+            r.permissions.has(PermissionFlagsBits.ManageChannels) ||
+            r.permissions.has(PermissionFlagsBits.ManageRoles) ||
+            r.permissions.has(PermissionFlagsBits.BanMembers) ||
+            r.permissions.has(PermissionFlagsBits.KickMembers))
+      );
+      if (dangerous.size > 0) {
+        await member.roles.remove(dangerous, "[Anti-Nuke] Rapid destructive actions").catch(() => {});
+        stripped = true;
+      }
+    }
+    const banned = await guild.members
+      .ban(executorId, { reason: "[Anti-Nuke] Exceeded " + cfg.nukeThreshold + " destructive actions (" + actionLabel + ")" })
+      .then(() => true)
+      .catch(() => false);
+
+    const embed = new EmbedBuilder()
+      .setTitle("Anti-Nuke Triggered")
+      .setColor(COLOR_ACCENT)
+      .addFields(
+        { name: "Executor", value: entry.executor.tag + " (`" + executorId + "`)", inline: true },
+        { name: "Action", value: actionLabel + " (" + arr.length + "/" + cfg.nukeWindowSec + "s)", inline: true },
+        { name: "Mitigation", value: banned ? "BANNED" : stripped ? "ROLES STRIPPED" : "ALERT ONLY", inline: true }
+      )
+      .setTimestamp();
+    await sendLog(guild, cfg, embed, [buildRaidControls(guild.id)]);
+  }
+}
+
+client.on("channelDelete", (ch) => renderSpeed.runAction(() => handleNukeEvent(ch.guild, AuditLogEvent.ChannelDelete, "Channel Delete"), 0));
+client.on("channelCreate", (ch) => renderSpeed.runAction(() => handleNukeEvent(ch.guild, AuditLogEvent.ChannelCreate, "Channel Create"), 0));
+client.on("roleDelete", (role) => renderSpeed.runAction(() => handleNukeEvent(role.guild, AuditLogEvent.RoleDelete, "Role Delete"), 0));
+client.on("roleCreate", (role) => renderSpeed.runAction(() => handleNukeEvent(role.guild, AuditLogEvent.RoleCreate, "Role Create"), 0));
+client.on("guildBanAdd", (ban) => renderSpeed.runAction(() => handleNukeEvent(ban.guild, AuditLogEvent.MemberBanAdd, "Mass Ban"), 0));
+client.on("guildMemberRemove", (m) => renderSpeed.runAction(() => handleNukeEvent(m.guild, AuditLogEvent.MemberKick, "Mass Kick"), 0));
+client.on("webhookUpdate", (ch) => renderSpeed.runAction(() => handleNukeEvent(ch.guild, AuditLogEvent.WebhookCreate, "Webhook Abuse"), 0));
+client.on("guildUpdate", (oldG, newG) => renderSpeed.runAction(() => handleNukeEvent(newG, AuditLogEvent.GuildUpdate, "Server Update"), 0));
+
+client.on("interactionCreate", async (interaction) => {
+  if (interaction.isButton()) {
+    const cid = String(interaction.customId || "");
+    if (!cid.startsWith("ar_")) return;
+    const [act, guildId] = cid.split(":");
+    const guild = interaction.guild;
+    if (!guild || guild.id !== guildId) return;
+    const cfg = getGuildConfig(guild.id);
+    if (!isStaffMember(interaction.member, cfg)) {
+      return interaction.reply({ content: "Only server staff can use Anti-Raid controls.", ephemeral: true });
+    }
+
+    if (act === "ar_unlock") {
+      await interaction.deferReply({ ephemeral: true });
+      const res = await setServerLockdown(guild, cfg, false, "Unlocked by " + interaction.user.tag);
+      return interaction.editReply("Server unlocked (`" + res.changed + "` channels restored).");
+    }
+    if (act === "ar_lock") {
+      await interaction.deferReply({ ephemeral: true });
+      const res = await setServerLockdown(guild, cfg, true, "Locked by " + interaction.user.tag);
+      return interaction.editReply("Server locked down (`" + res.changed + "` channels locked).");
+    }
+    if (act === "ar_ban_recent") {
+      await interaction.deferReply({ ephemeral: true });
+      const list = recentRaiders.get(guild.id) || [];
+      let banned = 0;
+      for (const item of list) {
+        if (Date.now() - item.ts <= 30 * 60 * 1000) {
+          const ok = await guild.members
+            .ban(item.id, { deleteMessageSeconds: 3600, reason: "Mass ban flagged raiders by " + interaction.user.tag })
+            .then(() => true)
+            .catch(() => false);
+          if (ok) banned++;
+        }
+      }
+      recentRaiders.set(guild.id, []);
+      return interaction.editReply("Banned `" + banned + "` flagged raiders from the last 30 minutes.");
+    }
+    return;
+  }
+
+  if (!interaction.isChatInputCommand() || interaction.commandName !== "antiraid") return;
+  const guild = interaction.guild;
+  if (!guild) {
+    return interaction.reply({ content: "This command can only be used inside a server.", ephemeral: true });
+  }
+  const cfg = getGuildConfig(guild.id);
+  if (!isStaffMember(interaction.member, cfg)) {
+    return interaction.reply({ content: "You need Manage Server permission to use Anti-Raid commands.", ephemeral: true });
+  }
+
+  const sub = interaction.options.getSubcommand();
+
+  if (sub === "status") {
+    const aiSt = aiAntiRaid.getStatus();
+    const sp = renderSpeed.getAntiRaidSpeedStats();
+    const embed = new EmbedBuilder()
+      .setTitle("Anti-Raid & Anti-Nuke Status")
+      .setColor(cfg.enabled ? COLOR_OK : COLOR_WARN)
+      .addFields(
+        { name: "Protection", value: cfg.enabled ? "ENABLED" : "DISABLED", inline: true },
+        { name: "Lockdown", value: cfg.lockdownActive ? "ACTIVE" : "OFF", inline: true },
+        { name: "Raid Action", value: cfg.raidAction.toUpperCase(), inline: true },
+        { name: "Join Threshold", value: cfg.joinThreshold + " joins / " + cfg.joinWindowSec + "s", inline: true },
+        { name: "Min Account Age", value: cfg.minAccountAgeHours + " hours", inline: true },
+        { name: "Spam Threshold", value: cfg.spamThreshold + " msgs / " + cfg.spamWindowSec + "s", inline: true },
+        { name: "Anti-Nuke", value: (cfg.antiNukeEnabled ? "ON" : "OFF") + " (" + cfg.nukeThreshold + "/" + cfg.nukeWindowSec + "s)", inline: true },
+        { name: "AI Engine", value: aiSt.aiMode, inline: true },
+        { name: "Render Speed", value: sp.eventLoopLagMs + "ms lag | " + sp.verdictCacheSize + " cached", inline: true },
+        { name: "Session Stats", value: "Blocked: " + stats.raidsBlocked + " | Spam: " + stats.spamDeleted + " | Nukes: " + stats.nukesStopped, inline: false }
+      )
+      .setTimestamp();
+    return interaction.reply({ embeds: [embed], ephemeral: true });
+  }
+
+  if (sub === "speed") {
+    const sp = renderSpeed.getAntiRaidSpeedStats();
+    const embed = new EmbedBuilder()
+      .setTitle("Anti-Raid Render Speed Metrics")
+      .setColor(COLOR_PRIMARY)
+      .addFields(
+        { name: "Render Mode", value: sp.isRender ? "Active" : "Local", inline: true },
+        { name: "Event Loop Lag", value: sp.eventLoopLagMs + " ms", inline: true },
+        { name: "Memory RSS", value: sp.rssMB + " MB", inline: true },
+        { name: "Verdict Cache", value: sp.verdictCacheSize + " entries (Hits: " + sp.metrics.verdictHits + ")", inline: true },
+        { name: "Action Queue", value: sp.activeActions + "/" + sp.maxConcurrent + " active (" + sp.queueDepth + " queued)", inline: true },
+        { name: "Health Pings", value: String(sp.metrics.healthPings), inline: true }
+      )
+      .setTimestamp();
+    return interaction.reply({ embeds: [embed], ephemeral: true });
+  }
+
+  if (sub === "toggle") {
+    cfg.enabled = interaction.options.getBoolean("enabled", true);
+    aiAntiRaid.setEnabled(cfg.enabled);
+    saveConfigs();
+    return interaction.reply({
+      content: "Anti-Raid protection is now **" + (cfg.enabled ? "ENABLED" : "DISABLED") + "**.",
+      ephemeral: true,
+    });
+  }
+
+  if (sub === "setup") {
+    const logCh = interaction.options.getChannel("log_channel");
+    const qRole = interaction.options.getRole("quarantine_role");
+    const action = interaction.options.getString("raid_action");
+    const autoLock = interaction.options.getBoolean("auto_lockdown");
+
+    if (logCh) cfg.logChannelId = logCh.id;
+    if (qRole) cfg.quarantineRoleId = qRole.id;
+    if (action) cfg.raidAction = action;
+    if (autoLock !== null) cfg.autoLockdown = autoLock;
+    saveConfigs();
+
+    return interaction.reply({
+      content:
+        "Configuration updated:\n" +
+        "- Log Channel: " + (cfg.logChannelId ? "<#" + cfg.logChannelId + ">" : "None") + "\n" +
+        "- Quarantine Role: " + (cfg.quarantineRoleId ? "<@&" + cfg.quarantineRoleId + ">" : "None") + "\n" +
+        "- Raid Action: `" + cfg.raidAction + "`\n" +
+        "- Auto-Lockdown: `" + cfg.autoLockdown + "`",
+      ephemeral: true,
+    });
+  }
+
+  if (sub === "thresholds") {
+    const jc = interaction.options.getInteger("join_count");
+    const js = interaction.options.getInteger("join_seconds");
+    const ma = interaction.options.getInteger("min_age_hours");
+    const sc = interaction.options.getInteger("spam_count");
+    const ml = interaction.options.getInteger("mention_limit");
+    const nl = interaction.options.getInteger("nuke_limit");
+
+    if (jc !== null) cfg.joinThreshold = jc;
+    if (js !== null) cfg.joinWindowSec = js;
+    if (ma !== null) cfg.minAccountAgeHours = ma;
+    if (sc !== null) cfg.spamThreshold = sc;
+    if (ml !== null) cfg.mentionLimit = ml;
+    if (nl !== null) cfg.nukeThreshold = nl;
+    saveConfigs();
+
+    return interaction.reply({
+      content:
+        "Thresholds updated: joins `" + cfg.joinThreshold + "/" + cfg.joinWindowSec + "s`, minAge `" + cfg.minAccountAgeHours + "h`, spam `" + cfg.spamThreshold + "/" + cfg.spamWindowSec + "s`, mentions `" + cfg.mentionLimit + "`, nuke `" + cfg.nukeThreshold + "/" + cfg.nukeWindowSec + "s`.",
+      ephemeral: true,
+    });
+  }
+
+  if (sub === "lockdown") {
+    const active = interaction.options.getBoolean("active", true);
+    const reason = interaction.options.getString("reason") || ("Manual by " + interaction.user.tag);
+    await interaction.deferReply({ ephemeral: true });
+    const res = await setServerLockdown(guild, cfg, active, reason);
+    return interaction.editReply((active ? "Locked down `" : "Unlocked `") + res.changed + "` channels.");
+  }
+
+  if (sub === "whitelist") {
+    const mode = interaction.options.getString("mode", true);
+    const user = interaction.options.getUser("user");
+    const role = interaction.options.getRole("role");
+
+    if (mode === "list") {
+      const uStr = cfg.whitelistUsers.length > 0 ? cfg.whitelistUsers.map((id) => "<@" + id + ">").join(", ") : "None";
+      const rStr = cfg.whitelistRoles.length > 0 ? cfg.whitelistRoles.map((id) => "<@&" + id + ">").join(", ") : "None";
+      return interaction.reply({ content: "**Whitelisted Users:** " + uStr + "\n**Whitelisted Roles:** " + rStr, ephemeral: true });
+    }
+
+    if (!user && !role) {
+      return interaction.reply({ content: "Provide a user or role to " + mode + ".", ephemeral: true });
+    }
+
+    if (user) {
+      if (mode === "add" && !cfg.whitelistUsers.includes(user.id)) cfg.whitelistUsers.push(user.id);
+      if (mode === "remove") cfg.whitelistUsers = cfg.whitelistUsers.filter((id) => id !== user.id);
+    }
+    if (role) {
+      if (mode === "add" && !cfg.whitelistRoles.includes(role.id)) cfg.whitelistRoles.push(role.id);
+      if (mode === "remove") cfg.whitelistRoles = cfg.whitelistRoles.filter((id) => id !== role.id);
+    }
+    saveConfigs();
+    return interaction.reply({ content: "Whitelist updated (" + mode + ").", ephemeral: true });
+  }
+
+  if (sub === "purge-raiders") {
+    const mins = interaction.options.getInteger("minutes") || 15;
+    const cutoff = Date.now() - mins * 60 * 1000;
+    const list = (recentRaiders.get(guild.id) || []).filter((x) => x.ts >= cutoff);
+    if (list.length === 0) {
+      return interaction.reply({ content: "No flagged raiders recorded in the last " + mins + " minutes.", ephemeral: true });
+    }
+    await interaction.deferReply({ ephemeral: true });
+    let count = 0;
+    for (const item of list) {
+      const ok = await guild.members
+        .ban(item.id, { deleteMessageSeconds: 3600, reason: "Purged raider by " + interaction.user.tag })
+        .then(() => true)
+        .catch(() => false);
+      if (ok) count++;
+    }
+    recentRaiders.set(guild.id, []);
+    return interaction.editReply("Purged (banned) `" + count + "` flagged raiders from the last " + mins + " minutes.");
+  }
+});
+
+process.on("unhandledRejection", () => {});
+process.on("uncaughtException", () => {});
+
 if (!TOKEN) {
-  console.error("DISCORD_TOKEN not set in environment secrets");
+  console.error("Missing ANTIRAID_TOKEN or DISCORD_TOKEN environment variable.");
   process.exit(1);
 }
 
-client.login(TOKEN);
-
-function sendJson(res, status, data, req) {
-  const headers = {
-    "Content-Type": "application/json; charset=utf-8",
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Headers": "Content-Type, x-api-key, Authorization, x-admin-key, x-oxygen-web",
-    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "X-Frame-Options": "DENY",
-    "X-Content-Type-Options": "nosniff",
-  };
-  const payload = JSON.stringify(data);
-  if (req) {
-    renderSpeed.sendCompressed(req, res, status, headers, payload);
-    return;
-  }
-  res.writeHead(status, headers);
-  res.end(payload);
-}
-
-function readJsonBody(req) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    let size = 0;
-    req.on("data", (c) => {
-      size += c.length;
-      if (size > MAX_BODY_SIZE) {
-        reject(new Error("Payload too large"));
-        req.destroy();
-        return;
-      }
-      chunks.push(c);
-    });
-    req.on("end", () => {
-      try {
-        const raw = Buffer.concat(chunks).toString("utf8");
-        resolve(raw ? JSON.parse(raw) : {});
-      } catch (e) {
-        reject(new Error("Invalid JSON body"));
-      }
-    });
-    req.on("error", reject);
-  });
-}
-
-function extractApiKey(req) {
-  const hdr = req.headers["x-api-key"];
-  if (hdr) return String(hdr).trim();
-  const auth = req.headers["authorization"] || "";
-  if (/^Bearer\s+/i.test(auth)) return auth.replace(/^Bearer\s+/i, "").trim();
-  return "";
-}
-
-const PORT = process.env.PORT || 3000;
-
-http.createServer(async (req, res) => {
-  if (req.method === "OPTIONS") {
-    res.writeHead(204, {
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Headers": "Content-Type, x-api-key, Authorization, x-admin-key, x-oxygen-web",
-      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    });
-    res.end();
-    return;
-  }
-
-  const parsedUrl = new URL(req.url, "http://localhost");
-  const pathname = parsedUrl.pathname;
-  const ip = (req.headers["x-forwarded-for"] || req.socket.remoteAddress || "0.0.0.0").split(",")[0].trim();
-
-
-  if (req.method === "GET" && (pathname === "/style.css" || pathname === "/app.js")) {
-    const fileName = pathname.slice(1);
-    const content = loadWebAsset(fileName);
-    if (content !== null) {
-      renderSpeed.sendCompressed(req, res, 200, {
-        "Content-Type": fileName.endsWith(".css") ? "text/css; charset=utf-8" : "application/javascript; charset=utf-8",
-        "Cache-Control": "no-store",
-      }, content);
-      return;
-    }
-    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
-    res.end("Not found");
-    return;
-  }
-
-  if (req.method === "GET" && (pathname === "/" || pathname === "/index.html")) {
-    renderSpeed.sendCompressed(req, res, 200, {
-      "Content-Type": "text/html; charset=utf-8",
-      "X-Content-Type-Options": "nosniff",
-    }, loadWebHtml());
-    return;
-  }
-
-  if (req.method === "GET" && (pathname === "/api/status" || pathname === "/api/health")) {
-    sendJson(res, 200, {
-      ok: true,
-      service: BOT_NAME,
-      uptime: Math.floor(process.uptime()),
-      botReady: Boolean(client.user),
-      totalRequests: requestLogs.length,
-      speed: renderSpeed.getSpeedStats(),
-      antiRaid: antiRaid.getStatus(),
-    }, req);
-    return;
-  }
-
-  if (req.method === "POST" && pathname === "/api/keys") {
-    const adminHdr = String(req.headers["x-admin-key"] || "").trim();
-    if (!ADMIN_KEY) {
-      sendJson(res, 503, { ok: false, error: "OXYGEN_ADMIN_KEY is not configured on the server" });
-      return;
-    }
-    if (!adminHdr || adminHdr !== ADMIN_KEY) {
-      sendJson(res, 401, { ok: false, error: "Invalid admin key" });
-      return;
-    }
-    try {
-      const body = await readJsonBody(req);
-      const { rawKey, rec } = createApiKeyRecord({
-        label: body.label || "API Key",
-        discordUserId: body.discordUserId || "",
-        email: body.email || "",
-      });
-      sendJson(res, 201, {
-        ok: true,
-        id: rec.id,
-        apiKey: rawKey,
-        label: rec.label,
-        createdAt: rec.createdAt,
-      });
-    } catch (e) {
-      sendJson(res, 400, { ok: false, error: e.message });
-    }
-    return;
-  }
-
-  if (req.method === "GET" && pathname.startsWith("/api/request/")) {
-    const reqId = pathname.slice("/api/request/".length).trim();
-    const rawKey = extractApiKey(req);
-    const adminHdr = String(req.headers["x-admin-key"] || "").trim();
-    const isWeb = req.headers["x-oxygen-web"] === "1";
-    const keyRec = rawKey ? verifyApiKey(rawKey) : null;
-    if (!keyRec && !(ADMIN_KEY && adminHdr === ADMIN_KEY) && !isWeb) {
-      sendJson(res, 401, { ok: false, error: "Valid API key required" });
-      return;
-    }
-    const entry = requestMap.get(reqId);
-    if (!entry) {
-      sendJson(res, 404, { ok: false, error: "Request ID not found" });
-      return;
-    }
-    sendJson(res, 200, {
-      ok: true,
-      requestId: entry.requestId,
-      fileName: entry.fileName,
-      date: entry.date,
-      inputSize: entry.inputSize,
-      outputSize: entry.outputSize,
-      options: entry.options,
-      tier: entry.tier,
-    });
-    return;
-  }
-
-  if (req.method === "GET" && pathname === "/api/requests") {
-    const rawKey = extractApiKey(req);
-    const adminHdr = String(req.headers["x-admin-key"] || "").trim();
-    const isAdmin = Boolean(ADMIN_KEY && adminHdr === ADMIN_KEY);
-    const keyRec = rawKey ? verifyApiKey(rawKey) : null;
-    if (!keyRec && !isAdmin) {
-      sendJson(res, 401, { ok: false, error: "Valid API key required" });
-      return;
-    }
-    const items = isAdmin
-      ? requestLogs.slice(0, 50)
-      : requestLogs.filter((r) => r.keyId === keyRec.id).slice(0, 50);
-    sendJson(res, 200, {
-      ok: true,
-      count: items.length,
-      requests: items.map((e) => ({
-        requestId: e.requestId,
-        fileName: e.fileName,
-        date: e.date,
-        inputSize: e.inputSize,
-        outputSize: e.outputSize,
-        options: e.options,
-        tier: e.tier,
-      })),
-    });
-    return;
-  }
-
-  if (req.method === "POST" && pathname === "/api/obfuscate") {
-    const rawKey = extractApiKey(req);
-    const isWeb = req.headers["x-oxygen-web"] === "1";
-    let keyRec = null;
-
-    if (rawKey) {
-      keyRec = verifyApiKey(rawKey);
-      if (!keyRec) {
-        sendJson(res, 401, { ok: false, error: "Invalid or revoked API key" });
-        return;
-      }
-      if (!checkRateLimit("key_" + keyRec.id, 60, 60000)) {
-        sendJson(res, 429, { ok: false, error: "API rate limit exceeded" });
-        return;
-      }
-    } else if (isWeb) {
-      if (!checkRateLimit("web_" + ip, 15, 60000)) {
-        sendJson(res, 429, { ok: false, error: "Too many public requests, please wait a minute" });
-        return;
-      }
-    } else {
-      sendJson(res, 401, { ok: false, error: "API key required for external requests (use x-api-key header)" });
-      return;
-    }
-
-    let body;
-    try {
-      body = await readJsonBody(req);
-    } catch (e) {
-      sendJson(res, 400, { ok: false, error: e.message });
-      return;
-    }
-
-    const code = typeof body.code === "string" ? body.code : "";
-    if (!code.trim()) {
-      sendJson(res, 400, { ok: false, error: "Missing 'code' string" });
-      return;
-    }
-    if (Buffer.byteLength(code, "utf8") > MAX_FILE_SIZE) {
-      sendJson(res, 413, { ok: false, error: "Code too large (max 1MB)" });
-      return;
-    }
-
-    const rawLevel = String(body.level || (body.max ? "max" : "medium")).toLowerCase();
-    const level = PRESET_MAP[rawLevel] ? rawLevel : "medium";
-    const preset = PRESET_MAP[level];
-    const online = Boolean(body.online);
-    const max = Boolean(body.max) || level === "max";
-    const dm = Boolean(body.dm);
-    const fileName = String(body.fileName || "script.lua").replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 64) || "script.lua";
-
-    const reqId = "req_" + crypto.randomBytes(5).toString("hex");
-    const tmpIn = path.join(TEMP_DIR, reqId + ".lua");
-    const tmpOut = path.join(TEMP_DIR, reqId + ".obfuscated.lua");
-
-    let obfuscated;
-    try {
-      obfuscated = await obfuscateCode(code, preset, tmpIn, tmpOut, online ? "online" : "offline");
-    } catch (e) {
-      cleanTemp([tmpIn, tmpOut]);
-      sendJson(res, 500, { ok: false, error: e.message });
-      return;
-    }
-    cleanTemp([tmpIn, tmpOut]);
-
-    if (keyRec) {
-      keyRec.uses = (keyRec.uses || 0) + 1;
-      saveApiKeys();
-    }
-
-    const inputSize = Buffer.byteLength(code, "utf8");
-    const outputSize = Buffer.byteLength(obfuscated, "utf8");
-    const date = new Date().toISOString();
-    const tier = keyRec ? "paid_api" : "public_free";
-
-    const logEntry = {
-      requestId: reqId,
-      fileName,
-      date,
-      inputSize,
-      outputSize,
-      options: { online, max, level, dm },
-      tier,
-      keyId: keyRec ? keyRec.id : "public",
-    };
-    recordRequestLog(logEntry);
-
-    if (dm && client.user) {
-      const targetDiscordId = String(body.discordUserId || (keyRec && keyRec.discordUserId) || "").trim();
-      if (targetDiscordId) {
-        try {
-          const userObj = await client.users.fetch(targetDiscordId);
-          if (userObj) {
-            const outName = `oxygen_${level}_${fileName}`;
-            const att = new AttachmentBuilder(Buffer.from(obfuscated, "utf8"), { name: outName });
-            await userObj.send({
-              content: `Oxygen API Build Ready (\`${reqId}\`) — **${level.toUpperCase()}** | **${online ? "ONLINE" : "OFFLINE"}**`,
-              files: [att],
-            });
-          }
-        } catch (e) {}
-      }
-    }
-
-    sendJson(res, 200, {
-      ok: true,
-      requestId: reqId,
-      fileName,
-      date,
-      inputSize,
-      outputSize,
-      options: { online, max, level, dm },
-      tier,
-      code: obfuscated,
-    }, req);
-    return;
-  }
-
-  sendJson(res, 404, { ok: false, error: "Not found" });
-}).listen(PORT, () => {
-  renderSpeed.startRenderOptimizer({ port: PORT });
-  console.log("Oxygen Web & API server listening on port " + PORT);
+renderSpeed.startAntiRaidRenderSpeed({
+  getStats: () => ({
+    guilds: client.guilds.cache.size,
+    stats,
+    ai: aiAntiRaid.getStatus(),
+  }),
 });
+
+client.login(TOKEN);
